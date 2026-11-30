@@ -24,12 +24,14 @@ from __future__ import annotations
 
 import argparse
 import sys
-from datetime import datetime
+from contextlib import closing
+from datetime import datetime, timedelta
 from statistics import median
 
-from predict_updown import (S, UA, day_ticks, flow_at, pick_board_proxies,
-                            prefix, tdx_connect, tdx_industry_peers,
-                            tencent_realtime, today_ticks, _tencent_kline_bars)
+from predict_updown import (S, UA, day_ticks, flow_at, historical_proxies,
+                            dated_bars, live_trade_date, live_ticks_at, market_now, proxy_pct_at,
+                            quote_stamp, require_history, tdx_connect, industry_for_window,
+                            realtime_quotes, _tencent_kline_bars)
 from continuation_analysis import (_market_ticks, _nearest, _quantile,
                                    snapshot_features)
 
@@ -233,34 +235,56 @@ def snap_to_level(price, levels, tol=0.006):
 
 # ───────────────────────── 环境与统计顶部 ─────────────────────────
 
-def index_snapshot(date=None):
-    """大盘涨跌: 实时=当前值, 回测=当日收盘值"""
+def index_snapshot(date=None, cutoff="15:00"):
+    """指数环境仅使用截止分钟可见的值。通达信历史分时为上午、下午各120根。"""
+    day = date or market_now().date().isoformat()
     out = {}
-    try:
-        if date:
-            for sym, nm in INDEX_SYMBOLS:
-                u = (f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
-                     f"?param={sym},day,,,400,")
-                d = S.get(u, headers={"User-Agent": UA}, timeout=15).json()["data"][sym]
-                bars = d.get("day") or d.get("qfqday")
-                closes = {b[0]: float(b[2]) for b in bars}
-                ds = sorted(closes)
-                if date in closes and ds.index(date) > 0:
-                    prev = closes[ds[ds.index(date) - 1]]
-                    out[nm] = round((closes[date] / prev - 1) * 100, 2)
-        else:
+    if not date:
+        try:
             r = S.get("https://qt.gtimg.cn/q=" + ",".join(s for s, _ in INDEX_SYMBOLS),
-                      headers={"User-Agent": UA}, timeout=10)
+                      headers={"User-Agent": UA}, timeout=6)
+            r.raise_for_status()
+            names = dict(INDEX_SYMBOLS)
             for line in r.content.decode("gbk", "ignore").split(";"):
                 if '"' not in line:
                     continue
-                v = line.split('"')[1].split("~")
-                if len(v) > 32:
-                    key = line.split("=")[0]
-                    for sym, nm in INDEX_SYMBOLS:
-                        if sym[2:] in key:
-                            out[nm] = float(v[32] or 0)
-    except Exception:
+                sym = line.split("=")[0].strip().removeprefix("v_")
+                fields = line.split('"')[1].split("~")
+                stamp = quote_stamp(fields[30])
+                if sym in names and stamp and stamp.date().isoformat() == day:
+                    hm = stamp.strftime("%H:%M")
+                    if hm == cutoff or (cutoff == "15:00" and hm >= cutoff):
+                        out[names[sym]] = float(fields[32])
+        except (OSError, ValueError, IndexError):
+            pass
+        if len(out) == len(INDEX_SYMBOLS):
+            return out
+    hour, minute = map(int, cutoff.split(":"))
+    elapsed = hour * 60 + minute - (9 * 60 + 30)
+    elapsed = min(elapsed, 120) + max(0, elapsed - 210)
+    if not 1 <= elapsed <= 240:
+        return out
+    try:
+        with closing(tdx_connect()) as api:
+            for sym, name in INDEX_SYMBOLS:
+                if name in out:
+                    continue
+                try:
+                    bars = dated_bars(sym, day) if date else None
+                    if bars and (len(bars) < 2 or bars[-1][0] != day):
+                        continue
+                    if bars:
+                        prev = float(bars[-2][2])
+                    else:
+                        end = (datetime.fromisoformat(day) - timedelta(days=1)).date().isoformat()
+                        prev = float(dated_bars(sym, end)[-1][2])
+                    rows = api.get_history_minute_time_data(int(sym.startswith("sh")), sym[2:],
+                                                            int(day.replace("-", "")))
+                    if rows and elapsed <= len(rows) <= 240 and prev > 0:
+                        out[name] = round((rows[elapsed - 1]["price"] / prev - 1) * 100, 2)
+                except (OSError, KeyError, ValueError, TypeError, IndexError):
+                    continue
+    except (OSError, RuntimeError):
         pass
     return out
 
@@ -495,6 +519,8 @@ def top_forecast(code, date=None, cutoff="10:00", train=240, leader=None,
     """动态压力位+当日/3日顶部预估, 返回可JSON序列化的dict.
 
     leader: 联动龙头代码(缺省自动取成交额最大的板块代理股)"""
+    if cutoff >= "15:00":
+        raise ValueError("当日已收盘，请选择收盘前的时点回看顶部预估")
     progress(f"[1/4] 拉取 {code} 日K...")
     raw_bars = parse_bars(_tencent_kline_bars(code, n=max(320, train + 70), fq=""))
     if len(raw_bars) < 80:
@@ -502,7 +528,7 @@ def top_forecast(code, date=None, cutoff="10:00", train=240, leader=None,
     dates = [b["date"] for b in raw_bars]
     api = tdx_connect()
     try:
-        q = tencent_realtime([code]).get(code, {})
+        q = realtime_quotes([code]).get(code, {}) if not date else {}
         if date:
             if date not in dates:
                 raise ValueError(f"{date}不是可用交易日")
@@ -516,11 +542,14 @@ def top_forecast(code, date=None, cutoff="10:00", train=240, leader=None,
         else:
             if not q or not q.get("last_close"):
                 raise ValueError("实时行情或昨收获取失败")
-            target_ticks = today_ticks(api, code)
+            display_date = live_trade_date(q)
+            require_history(dates, display_date)
+            target_ticks = live_ticks_at(api, code, q, cutoff)
             prev_close = q["last_close"]
-            display_date = datetime.now().strftime("%Y-%m-%d")
             hist_bars = [b for b in raw_bars if b["date"] < display_date]
             ti = len(hist_bars)
+        if ti < 30:
+            raise ValueError("目标日期之前的日线不足")
         if not target_ticks:
             raise ValueError("未取得目标日分笔数据")
 
@@ -529,13 +558,13 @@ def top_forecast(code, date=None, cutoff="10:00", train=240, leader=None,
 
         # ── 板块代理与联动龙头 ──
         proxies, board_names = [], []
+        membership = None
         try:
-            _, peers = tdx_industry_peers(api, code)
-            if peers:
-                proxies, peer_quotes = pick_board_proxies(code, peers,
-                                                          return_quotes=True)
-                board_names = [peer_quotes[p]["name"] for p in proxies
-                               if p in peer_quotes]
+            anchor = dates[max(6, ti - train) - 1]
+            _, peers, membership = industry_for_window(api, code, anchor, live=not date)
+            if peers and membership["point_in_time"]:
+                proxies = historical_proxies(peers, anchor)
+                board_names = list(proxies)
         except Exception:
             pass
         leader_code = leader or (proxies[0] if proxies else None)
@@ -547,10 +576,12 @@ def top_forecast(code, date=None, cutoff="10:00", train=240, leader=None,
                                                        fq=""))
                 leader_prev = {lbars[i]["date"]: lbars[i - 1]["close"]
                                for i in range(1, len(lbars))}
-                lq = tencent_realtime([leader_code]).get(leader_code)
+                lq = realtime_quotes([leader_code]).get(leader_code) if not date else None
                 leader_name = lq["name"] if lq else leader_code
                 if not date and lq:
-                    target["leader_pct"] = lq["pct"]
+                    pct = proxy_pct_at(api, leader_code, lq, cutoff)
+                    if pct is not None:
+                        target["leader_pct"] = pct
             except Exception:
                 leader_code = None
 
@@ -647,15 +678,15 @@ def top_forecast(code, date=None, cutoff="10:00", train=240, leader=None,
                                     bps.append((ppx / ppc - 1) * 100)
                     board_pct = sum(bps) / len(bps) if bps else None
                 else:
-                    rq = tencent_realtime(proxies)
-                    bps = [rq[p]["pct"] for p in proxies if p in rq]
+                    rq = realtime_quotes(proxies)
+                    bps = [v for p in proxies if (v := proxy_pct_at(api, p, rq.get(p), cutoff)) is not None]
                     board_pct = sum(bps) / len(bps) if bps else None
         except Exception:
             pass
     finally:
         api.disconnect()
 
-    indices = index_snapshot(date)
+    indices = index_snapshot(date, cutoff)
     step, stance, env_note = env_stance(board_pct, indices)
     qlo, qhi = QUANT_BANDS[step]
     qop = (qlo + qhi) / 2
@@ -810,13 +841,18 @@ def top_forecast(code, date=None, cutoff="10:00", train=240, leader=None,
         if date:
             ex = post_cutoff_extremes(target_ticks, cutoff, px)
             fut = raw_bars[ti + 1:ti + 3]
-            if ex and len(fut) == 2:
+            now = market_now()
+            complete = fut and (fut[-1]["date"] < now.date().isoformat() or
+                                (fut[-1]["date"] == now.date().isoformat() and now.hour >= 15))
+            if ex and len(fut) == 2 and complete:
                 actual_top = max([ex["high_px"]] + [b["high"] for b in fut])
                 multiday_est["actual"] = {
                     "high": actual_top,
                     "pct": round((actual_top / px - 1) * 100, 2)}
 
     warnings = []
+    if not proxies:
+        warnings.append("板块代理缺少可验证的历史行业或成交数据，未纳入板块环境")
     if surge and surge["active"] and not surge["cond_quantiles"]:
         warnings.append("暴涨日特征触发但历史同条件样本不足, 高抛区未上移 — 建议只减不清")
     if crash and crash["active"] and not crash["cond_quantiles"]:
@@ -840,7 +876,7 @@ def top_forecast(code, date=None, cutoff="10:00", train=240, leader=None,
         "vwap": round(target["vwap"], 2), "limit_up": limit_up,
         "env": {"indices": indices, "board_pct": (round(board_pct, 2)
                                                   if board_pct is not None else None),
-                "board_proxies": board_names, "step": step,
+                "board_proxies": board_names, "industry_membership": membership, "step": step,
                 "stance": stance, "note": env_note,
                 "band": [qlo, qhi]},
         "resistance": resistance, "support": support,

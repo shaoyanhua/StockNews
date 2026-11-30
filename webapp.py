@@ -10,6 +10,7 @@
 运行:  python webapp.py   然后浏览器打开  http://127.0.0.1:8688
 """
 import json
+import math
 import os
 import threading
 import time
@@ -20,11 +21,12 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
-from predict_updown import (run_prediction, day_ticks, today_ticks, amount_at,
+from predict_updown import (run_prediction, day_ticks, live_ticks_at, amount_at,
+                            market_now, quote_current, quote_stamp, require_history, MARKET_TZ,
                             tdx_connect, tencent_kline, tencent_kline_vol,
-                            tencent_realtime, S, UA, RemoteDataError)
+                            realtime_quotes, S, UA, RemoteDataError)
 from continuation_analysis import continuation_run
-from resistance_levels import top_forecast
+from resistance_levels import INDEX_SYMBOLS, index_snapshot, top_forecast
 
 PORT = int(os.environ.get("STOCKNEWS_PORT", "8688"))
 STOCKS = [("300308", "中际旭创"), ("002384", "东山精密"), ("688256", "寒武纪"),
@@ -48,9 +50,11 @@ WATCHLIST = [
     ("688256", "寒武纪", "算力芯片"), ("688041", "海光信息", "算力芯片"),
     ("688008", "澜起科技", "存储接口"), ("603986", "兆易创新", "存储"),
     ("001309", "德明利", "存储"), ("301308", "江波龙", "存储"),
-    ("002371", "北方华创", "半导体设备"), ("600584", "长电科技", "封测"),
+    ("002371", "北方华创", "半导体设备"), ("300604", "长川科技", "半导体设备"),
+    ("688120", "华海清科", "半导体设备"), ("600584", "长电科技", "封测"),
     ("002156", "通富微电", "封测"), ("600206", "有研新材", "半导体材料"),
-    ("688146", "中船特气", "半导体材料"), ("600176", "中国巨石", "玻纤材料"),
+    ("688146", "中船特气", "半导体材料"), ("688432", "有研硅", "半导体材料"),
+    ("600176", "中国巨石", "玻纤材料"),
     ("000636", "风华高科", "被动元件"),
     ("002428", "云南锗业", "稀有金属"), ("000657", "中钨高新", "稀有金属"),
     ("000725", "京东方A", "面板"),
@@ -87,7 +91,7 @@ DEFENSIVE = {"601939", "601288", "601088", "600900", "601919", "601728", "601857
 # 重点监视对象: 持仓/待买核心票, 跌幅达阈值立即告警
 FOCUS = {"600183", "600176", "002916", "603986",
          "688256", "600206", "002384", "301217",
-         "300394", "300502",
+         "300394", "300502", "688825", "300604",
          "515050", "588200", "560780"}   # 通信ETF华夏 / 科创芯片ETF嘉实 / 半导体设备ETF广发
 
 # 告警阈值(当日涨跌幅, 单位%)
@@ -112,39 +116,6 @@ _WL_HIST_WINDOW = 1200             # 滚动样本保留窗口(秒)
 _WL_TREND_TTL = 600                # 趋势快照缓存有效期(秒)
 
 
-def _index_pcts(date):
-    """上证指数/科创50 涨跌幅 (回测=当日收盘, 实时=当前)"""
-    out = {}
-    try:
-        if date:
-            for sym, nm in (("sh000001", "上证指数"), ("sz399006", "创业板指"),
-                            ("sh000688", "科创50")):
-                u = (f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
-                     f"?param={sym},day,,,120,")
-                d = S.get(u, headers={"User-Agent": UA}, timeout=15).json()["data"][sym]
-                bars = d.get("day") or d.get("qfqday")
-                closes = {b[0]: float(b[2]) for b in bars}
-                ds = sorted(closes)
-                if date in closes and ds.index(date) > 0:
-                    prev = closes[ds[ds.index(date) - 1]]
-                    out[nm] = round((closes[date] / prev - 1) * 100, 2)
-        else:
-            r = S.get("https://qt.gtimg.cn/q=sh000001,sz399006,sh000688",
-                      headers={"User-Agent": UA}, timeout=10)
-            for line in r.content.decode("gbk", "ignore").split(";"):
-                if '"' not in line:
-                    continue
-                v = line.split('"')[1].split("~")
-                if len(v) > 32:
-                    key = line.split("=")[0]
-                    nm = ("上证指数" if "000001" in key else
-                          ("创业板指" if "399006" in key else "科创50"))
-                    out[nm] = float(v[32] or 0)
-    except Exception:
-        pass
-    return out
-
-
 def resonance_run(date, cutoff):
     """四票共振: 逐只run_prediction + 盘口扩展信息 + 共振评分"""
     api = tdx_connect()
@@ -154,21 +125,22 @@ def resonance_run(date, cutoff):
             r = run_prediction(code, date, cutoff)
             if date:
                 ticks = day_ticks(api, code, int(date.replace("-", "")))
-                kr = tencent_kline(code, n=90, fq="")
+                kr = tencent_kline(code, n=350, fq="")
                 ds = [d for d, _ in kr]
                 kc = dict(kr)
                 i = ds.index(date)
+                if i == 0:
+                    raise ValueError("共振回看缺少上一交易日收盘价")
                 prev_close, prev_date = kc[ds[i - 1]], ds[i - 1]
             else:
-                ticks = today_ticks(api, code)
-                q = tencent_realtime([code])[code]
+                q = realtime_quotes([code])[code]
+                ticks = live_ticks_at(api, code, q, cutoff)
                 prev_close = q["last_close"]
                 kr = tencent_kline(code, n=10, fq="")
                 ds = [d for d, _ in kr]
-                from datetime import datetime as _dt
-                today = _dt.now().strftime("%Y-%m-%d")
+                today = market_now().strftime("%Y-%m-%d")
                 prev_date = ds[-2] if ds and ds[-1] == today else ds[-1]
-            upto = [t for t in ticks if t["time"] <= cutoff]
+            upto = [t for t in ticks if "09:25" <= t["time"] <= cutoff and t["vol"] > 0]
             vol = sum(t["vol"] for t in upto)
             vwap = (sum(t["price"] * t["vol"] for t in upto) / vol) if vol else None
             open_p = upto[0]["price"] if upto else None
@@ -189,12 +161,20 @@ def resonance_run(date, cutoff):
             stocks.append(r)
     finally:
         api.disconnect()
-    idx = _index_pcts(date)
+    idx = index_snapshot(date, cutoff)
 
+    return resonance_summary(stocks, extras, idx, cutoff)
+
+
+def resonance_summary(stocks, extras, idx, cutoff):
     conds = []
+
     def add(name, pts, met):
-        conds.append({"name": name, "pts": pts, "met": bool(met)})
-    add("四只预测全部上涨", 2, all(s["prob_up"] >= 0.5 for s in stocks))
+        conds.append({"name": name, "pts": pts, "met": met})
+
+    guarded = [s["code"] for s in stocks if s["quality"]["model_guard"]]
+    up = all(s["prob_up"] >= 0.5 for s in stocks)
+    add("四只通过验证且预测上涨", 2, None if guarded else up)
     branches = {}
     for s, e in zip(stocks, extras):
         branches.setdefault(e["branch"], []).append(s["features"]["board"])
@@ -208,9 +188,10 @@ def resonance_run(date, cutoff):
     amt_ok = [e for e in extras if e["amt_prev"]]
     heavier = (sum(e["amt"] for e in amt_ok) >=
                1.1 * sum(e["amt_prev"] for e in amt_ok)) if amt_ok else False
-    add("AI硬件板块放量上涨(较昨日同时段+10%)", 2, board_avg > 0 and heavier)
+    complete_vol = len(amt_ok) == len(extras)
+    add("AI硬件板块放量上涨(较昨日同时段+10%)", 2, (board_avg > 0 and heavier) if complete_vol else None)
     add("大盘/科创50无明显下跌(>-0.5%)", 1,
-        bool(idx) and all(v > -0.5 for v in idx.values()))
+        all(v > -0.5 for v in idx.values()) if all(name in idx for _, name in INDEX_SYMBOLS) else None)
     add("四只集体高开回落", -3,
         all(e["gap_up"] for e in extras) and all(e["below_open"] for e in extras))
     add("两只以上跌破分时均价线", -3,
@@ -218,7 +199,20 @@ def resonance_run(date, cutoff):
     add("板块上涨但资金合计流出", -2,
         board_avg > 0 and sum(s["features"]["main"] for s in stocks) < 0)
     score = sum(c["pts"] for c in conds if c["met"])
-    if score >= 8:
+    incomplete = any(c["met"] is None for c in conds)
+    eligible = not incomplete and cutoff < "15:00"
+    if cutoff >= "15:00":
+        band = "已收盘 · 共振复盘"
+    elif incomplete:
+        reasons = []
+        if guarded:
+            reasons.append("单股验证或数据未通过 " + "、".join(guarded))
+        if not complete_vol:
+            reasons.append("昨日同时段成交额不全")
+        if len(idx) < len(INDEX_SYMBOLS):
+            reasons.append("指数缺失")
+        band = "仅供观察 · " + "；".join(reasons)
+    elif score >= 8:
         band = "强共振 — 可顺势操作, 但不追直线拉升"
     elif score >= 5:
         band = "偏强 — 小仓位或等回踩"
@@ -227,7 +221,7 @@ def resonance_run(date, cutoff):
     else:
         band = "预测失效 — 不执行买入"
     branch_up_count = sum(sum(v) / len(v) > 0 for v in branches.values())
-    return {"score": score, "band": band, "conds": conds, "indices": idx,
+    return {"score": score, "signal_eligible": eligible, "band": band, "conds": conds, "indices": idx,
             "branch_up_count": branch_up_count, "branch_count": len(branches),
             "stocks": stocks, "extras": extras,
             "date": stocks[0]["date"], "cutoff": cutoff}
@@ -241,7 +235,7 @@ def continuation_group_run(date, cutoff):
         result = continuation_run(
             stock["code"], date, cutoff,
             board_pct=stock["features"]["board"],
-            indices=resonance["indices"], resonance_score=resonance["score"],
+            indices=resonance["indices"], resonance_score=resonance["score"] if resonance["signal_eligible"] else None,
             branch_up_count=resonance["branch_up_count"])
         result["base_prediction"] = {
             "prob_up": stock["prob_up"], "advice": stock["advice"],
@@ -263,29 +257,39 @@ def continuation_group_run(date, cutoff):
 
 def _em_batch_quote(codes):
     """东财批量资金流(单请求覆盖全池, 尽力而为)。返回 {code: {...}}，任一字段缺失记为None。
-    仅用作主力资金增强信号；价格/涨幅一律以 tencent_realtime 为准(见 watchlist_run)。"""
+    仅用作主力资金增强信号；价格/涨幅一律以 realtime_quotes 为准(见 watchlist_run)。"""
     # 与 predict_updown.prefix 保持一致: 6/9/5(沪市ETF)开头为沪市
     secids = ",".join(f"{1 if c.startswith(('6', '9', '5')) else 0}.{c}" for c in codes)
     r = S.get("https://push2.eastmoney.com/api/qt/ulist.np/get", params={
         "fltt": "2",
-        "fields": "f12,f13,f14,f2,f3,f8,f9,f23,f20,f62,f184,f66",
+        "fields": "f12,f13,f14,f2,f3,f8,f9,f23,f20,f62,f184,f66,f124",
         "secids": secids,
     }, headers={"User-Agent": UA, "Referer": "https://quote.eastmoney.com/"}, timeout=8)
+    r.raise_for_status()
     out = {}
     for row in (r.json().get("data") or {}).get("diff") or []:
         code = row.get("f12")
-        if not code:
+        if not code or not row.get("f124"):
             continue
 
         def g(k):
-            v = row.get(k)
-            return None if v in (None, "-") else v
+            try:
+                v = float(row[k])
+                return v if math.isfinite(v) else None
+            except (KeyError, TypeError, ValueError):
+                return None
+
+        try:
+            stamp = datetime.fromtimestamp(float(row["f124"]), MARKET_TZ)
+        except (ValueError, TypeError, OSError, OverflowError):
+            continue
 
         mcap = g("f20")
         main_net = g("f62")
         super_net = g("f66")
         out[code] = {
-            "name": g("f14"), "price": g("f2"), "pct": g("f3"), "turnover": g("f8"),
+            "stamp": stamp,
+            "name": row.get("f14"), "price": g("f2"), "pct": g("f3"), "turnover": g("f8"),
             "pe": g("f9"), "pb": g("f23"),
             "mcap_yi": round(mcap / 1e8, 1) if mcap is not None else None,
             "main_net_yi": round(main_net / 1e8, 2) if main_net is not None else None,
@@ -300,22 +304,32 @@ _EM_STALE_MAX = 300     # 东财连续失败时, 旧数据最多沿用的秒数
 _wl_em = {"ts": 0.0, "ok_ts": 0.0, "data": {}}
 
 
-def _em_cached(codes):
-    """带TTL的东财资金流。失败时沿用旧数据(超过 _EM_STALE_MAX 则视为缺失)。"""
-    now = time.time()
-    with _wl_lock:
-        if now - _wl_em["ts"] < _EM_TTL:
-            return _wl_em["data"] if now - _wl_em["ok_ts"] < _EM_STALE_MAX else {}
-        _wl_em["ts"] = now   # 先占位, 防止并发请求同时打东财
+_wl_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="stocknews-radar")
+_wl_pending = set()
+
+
+def _refresh_flows(codes):
+    data = {}
     try:
         data = _em_batch_quote(codes)
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    finally:
         with _wl_lock:
             if data:
                 _wl_em["data"], _wl_em["ok_ts"] = data, time.time()
-    except Exception:
-        pass
+            _wl_em["ts"] = time.time()
+            _wl_em["pending"] = False
+
+
+def _em_cached(codes):
+    """直接返回有效缓存；后台刷新不占用报价响应时间。"""
+    now = time.time()
     with _wl_lock:
-        return _wl_em["data"] if time.time() - _wl_em["ok_ts"] < _EM_STALE_MAX else {}
+        if not _wl_em.get("pending") and now - _wl_em["ts"] >= _EM_TTL:
+            _wl_em["pending"] = True
+            _wl_pool.submit(_refresh_flows, codes)
+        return _wl_em["data"] if now - _wl_em["ok_ts"] < _EM_STALE_MAX else {}
 
 
 _TREND_NA = {"above_ma20": None, "above_ma60": None, "ma20_rising": None,
@@ -337,7 +351,7 @@ def _trend_features(cl):
     ext20 = price / max(cl[-20:]) - 1
     return {
         "above_ma20": bool(price > ma20),
-        "above_ma60": bool(ma60 is None or ma20 > ma60),
+        "above_ma60": ma20 > ma60 if ma60 is not None else None,
         "ma20_rising": bool(ma20 > ma20_5ago),
         "ret20_pct": round(ret20 * 100, 1) if ret20 is not None else None,
         "ret5_pct": round(ret5 * 100, 1) if ret5 is not None else None,
@@ -345,36 +359,48 @@ def _trend_features(cl):
     }
 
 
-def _trend_snapshot(code):
-    """取"截至上一交易日"的日线原料, 10分钟缓存(日线变化慢, 无需每次拉取)。
-
-    只缓存原料(D-1及之前的前复权收盘序列 + 前5日均量), 不在这里算趋势特征 ——
-    特征由 watchlist_run 用「D-1序列 + 当前实时价」现算, 与盘中回测
-    backtest_intraday_cutoffs.py(`_trend_features(cl_series + [p_now])`)完全同口径。
-    旧实现直接用腾讯日K原样算特征: 盘前不含今日bar(位置停留在昨收), 盘中是否含今日bar
-    又取决于数据源刷新, 且缓存10分钟 —— 回测验证过的准确率并不能代表线上实际跑的口径。
-    显式按日期剔除今日bar, 无论数据源当时是否已生成今日bar, 结果都一致。"""
-    now = time.time()
-    cached = _wl_trend_cache.get(code)
-    if cached and now - cached[0] < _WL_TREND_TTL:
-        return cached[1]
-    today = datetime.now().strftime("%Y-%m-%d")
+def _refresh_trend(code, day):
+    """取上一交易日及之前的日线素材，供后续轮询与实时价格合并。"""
     result = {"closes": [], "avg5_vol": None}
     try:
         bars = tencent_kline(code, n=70, fq="qfq")  # [(date, close)]
-        result["closes"] = [c for d, c in bars if d < today]
+        require_history(dict(bars), day)
+        result["closes"] = [c for d, c in bars if d < day]
+        result["previous_session"] = max(d for d, _ in bars if d < day)
         try:
             # 前5个完整交易日均量(手) —— 用于盘中算同时段量比
             vd = tencent_kline_vol(code, n=12)
-            v5 = [v for d, v in sorted(vd.items()) if d < today][-5:]
+            require_history(vd, day)
+            v5 = [v for d, v in sorted(vd.items()) if d < day][-5:]
             result["avg5_vol"] = (sum(v5) / len(v5)) if len(v5) >= 3 else None
         except Exception:
             pass
     except Exception:
         pass
+    finally:
+        with _wl_lock:
+            previous = _wl_trend_cache.get(code)
+            if not previous or previous[2] <= day:
+                _wl_trend_cache[code] = (time.time(), result, day)
+            _wl_pending.discard((day, code))
+
+
+def _trend_snapshots(codes, day):
+    snapshots = {}
+    now = time.time()
     with _wl_lock:
-        _wl_trend_cache[code] = (now, result)
-    return result
+        for code in codes:
+            cached = _wl_trend_cache.get(code)
+            if cached and cached[2] == day:
+                snapshots[code] = result = cached[1]
+                ttl = _WL_TREND_TTL if result["closes"] and result["avg5_vol"] is not None else 30
+                if now - cached[0] < ttl:
+                    continue
+            key = (day, code)
+            if key not in _wl_pending:
+                _wl_pending.add(key)
+                _wl_pool.submit(_refresh_trend, code, day)
+    return snapshots
 
 
 def _classify_wave(trend, pct):
@@ -401,12 +427,12 @@ def _classify_wave(trend, pct):
     return "调整/破位", False
 
 
-def _momentum(code, pct):
+def _momentum(code, pct, observed=None):
     """近5/15分钟涨速变化: 服务端维护滚动样本自算, 不依赖额外接口。"""
-    now = time.time()
+    now = observed if observed is not None else time.time()
     with _wl_lock:
         hist = _wl_history.setdefault(code, [])
-        if pct is not None:
+        if pct is not None and (not hist or now > hist[-1][0]):
             hist.append((now, pct))
         cutoff = now - _WL_HIST_WINDOW
         while hist and hist[0][0] < cutoff:
@@ -554,7 +580,7 @@ def _shape_state(code, q, main_pct, now_hm):
     if not (px and hi and lo and vwap):
         return {"state": "数据不足", "n": None, "conds": [], "partial": True}
 
-    today = datetime.now().strftime("%Y-%m-%d")
+    today = market_now().strftime("%Y-%m-%d")
     with _wl_lock:
         d = _wl_day.get(code)
         # 缺任一键都视为需要重建(跨日重置, 也防御被部分写入的脏状态)
@@ -581,8 +607,7 @@ def _shape_state(code, q, main_pct, now_hm):
     dvw = (px / vwap - 1) * 100
     dhi = (px / hi - 1) * 100
     peak = snap["peak_main"]
-    decay_ok = (main_pct is not None and peak is not None
-                and main_pct > 0 and main_pct >= peak * 0.6)
+    decay_ok = (main_pct > 0 and main_pct >= peak * 0.6) if main_pct is not None and peak is not None else None
     # 破线持续时长 —— 按"交易分钟"算而非墙钟分钟: 11:25破线、13:05复查,
     # 墙钟差100分钟但真实交易只过了10分钟, 旧算法会把午休90分钟计入, 误触发≥60分钟的危险否决
     below_min = None
@@ -612,6 +637,8 @@ def _shape_state(code, q, main_pct, now_hm):
 
     if n >= 4:
         state = "突破冲高成功" if surge else "继续强势"
+    elif decay_ok is None and n in (2, 3):
+        state = "数据不足"  # 缺失的一项会改变档位，保留独立的价格破线否决。
     elif n <= 2:
         state = "危险：回落走弱"
     else:
@@ -633,7 +660,8 @@ def _shape_state(code, q, main_pct, now_hm):
             state = "继续强势"     # 现价在均价线下方, 不能叫"突破成功"
 
     partial = (main_pct is None or peak is None or snap["first_seen"] > "10:00")
-    return {"state": state, "n": n, "conds": conds, "pos": round(pos, 0),
+    return {"state": state, "n": n, "available": sum(c["met"] is not None for c in conds),
+            "conds": conds, "pos": round(pos, 0),
             "dvw": round(dvw, 2), "dhi": round(dhi, 2), "surge": surge,
             "peak_main": peak, "below_min": below_min, "partial": partial,
             "note": ("资金峰值不完整(服务启动较晚)" if snap["first_seen"] > "10:00" else "")}
@@ -681,30 +709,28 @@ def watchlist_run():
     """换赛道雷达: 观察池全量实时强度快照, 按综合评分降序 + 按赛道聚合。"""
     codes = [c for c, _, _ in WATCHLIST]
     try:
-        rt = tencent_realtime(codes)  # 价格/涨幅主数据源, 稳定可达
+        rt = realtime_quotes(codes)  # 价格/涨幅主数据源, 稳定可达
     except Exception:
         rt = {}
-    flows = _em_cached(codes)  # 主力资金增强信号, 尽力而为; 东财拒连时仅资金标签显示"数据缺"
+    if not rt:
+        raise RemoteDataError("腾讯及新浪均未返回观察池有效行情")
+    now = market_now()
+    current = {c: q for c, q in rt.items() if quote_current(quote_stamp(q["stamp"]), now)}
+    flow_quotes = _em_cached(codes)
 
-    snaps = {}
-    with ThreadPoolExecutor(max_workers=8) as ex:
-        futs = {ex.submit(_trend_snapshot, c): c for c in codes}
-        for fut in futs:
-            code = futs[fut]
-            try:
-                snaps[code] = fut.result()
-            except Exception:
-                snaps[code] = {"closes": [], "avg5_vol": None}
-
-    now_hm = datetime.now().strftime("%H:%M")
-    today = datetime.now().strftime("%Y-%m-%d")
+    today = now.date().isoformat()
+    snaps = _trend_snapshots(current, today)
+    flows = {c: f for c, f in flow_quotes.items() if c in current and quote_current(f["stamp"], now)}
     items = []
     for code, name, branch in WATCHLIST:
-        q = rt.get(code) or {}
+        original = rt.get(code) or {}
+        stamp = quote_stamp(original.get("stamp"))
+        q = current.get(code) or {}
+        now_hm = stamp.strftime("%H:%M") if stamp else now.strftime("%H:%M")
         f = flows.get(code) or {}
         pct = q.get("pct")
         main_pct = f.get("main_pct")
-        mom = _momentum(code, pct)
+        mom = _momentum(code, pct, stamp.timestamp() if q else None)
         sn = snaps.get(code) or {}
         closes = sn.get("closes") or []
         live_px = q.get("price")
@@ -752,7 +778,8 @@ def watchlist_run():
 
         items.append({
             "code": code, "name": q.get("name") or name, "branch": branch,
-            "price": q.get("price"), "pct": pct, "turnover": q.get("turnover"),
+            "quote_time": stamp.strftime("%Y-%m-%d %H:%M:%S") if stamp else None,
+            "quote_current": bool(q), "quote_source": original.get("source"), "price": original.get("price"), "pct": pct, "turnover": q.get("turnover"),
             "mcap_yi": f.get("mcap_yi"),
             "main_net_yi": f.get("main_net_yi"), "main_pct": main_pct,
             "super_net_yi": f.get("super_net_yi"),
@@ -774,34 +801,35 @@ def watchlist_run():
             "vwap": q.get("vwap"),
             "vol_ratio": vol["ratio"], "vol_label": vol["label"],
             "vol_tier": vol["tier"], "vol_warn": vol["warn"],
-            "shape": shape["state"], "shape_n": shape.get("n"),
+            "shape": shape["state"], "shape_n": shape.get("n"), "shape_available": shape.get("available"),
             "shape_conds": shape.get("conds", []),
             "shape_partial": shape.get("partial", False),
             "shape_note": shape.get("note", ""),
             "alert": alert, "alert_reason": alert_reason,
         })
-    items.sort(key=lambda x: -x["score"])
+    items.sort(key=lambda x: (not x["quote_current"], -x["score"]))
 
     sectors = OrderedDict()
     for it in items:
-        sectors.setdefault(it["branch"], []).append(it)
+        if it["quote_current"]:
+            sectors.setdefault(it["branch"], []).append(it)
     sector_list = []
     for branch, arr in sectors.items():
         n = len(arr)
         avg_score = round(sum(x["score"] for x in arr) / n, 2)
         pct_vals = [x["pct"] for x in arr if x["pct"] is not None]
         avg_pct = round(sum(pct_vals) / len(pct_vals), 2) if pct_vals else None
+        flow_n = sum(x["main_pct"] is not None for x in arr)
         inflow_n = sum(1 for x in arr if x["main_inflow"])
         strong_n = sum(1 for x in arr if x["is_strong"])
         sector_list.append({"branch": branch, "n": n, "avg_score": avg_score,
-                             "avg_pct": avg_pct, "inflow_n": inflow_n,
+                             "avg_pct": avg_pct, "inflow_n": inflow_n, "flow_n": flow_n,
                              "strong_n": strong_n})
     # 换赛道优先看"强势家数占比", 其次看均分: 一条赛道整体在动比个别票冲高更值得切入
     sector_list.sort(key=lambda x: (-(x["strong_n"] / x["n"]), -x["avg_score"]))
 
     # ── 避险信号 ──
-    # 红利/防御 在涨 而 成长在跌 = 资金撤离风险资产, 是"有重大利空"的经典特征。
-    # 只看红利自己涨跌没用(它波动小), 关键是与成长的剪刀差 + 是否有真金白银流入。
+    # 风格相对强弱只由价格计算；资金占比另列，并保留实际覆盖家数。
     dfs = [x for x in items if x["is_defensive"] and x["pct"] is not None]
     grw = [x for x in items if not x["is_defensive"] and x["pct"] is not None]
     risk = None
@@ -813,19 +841,19 @@ def watchlist_run():
         d_flow = [x["main_pct"] for x in dfs if x["main_pct"] is not None]
         d_flow_avg = (sum(d_flow) / len(d_flow)) if d_flow else None
         if d_pct > 0 and g_pct < 0 and spread >= 2.0:
-            lvl, txt = "danger", "资金明显撤向防御，警惕重大利空"
+            lvl, txt = "danger", "防御上涨、成长下跌，平均涨幅差达到2个百分点"
         elif d_pct > 0 and g_pct < 0:
-            lvl, txt = "warn", "资金转向防御，成长承压"
+            lvl, txt = "warn", "防御上涨、成长下跌"
         elif spread >= 2.0:
-            lvl, txt = "warn", "红利显著跑赢成长，风险偏好下降"
+            lvl, txt = "warn", "防御平均涨幅领先成长至少2个百分点"
         elif g_pct > 0 and d_pct < g_pct:
-            lvl, txt = "", "风险偏好正常，资金在成长端"
+            lvl, txt = "", "成长上涨，平均涨幅领先防御"
         else:
             lvl, txt = "", "无明显避险迹象"
         risk = {"level": lvl, "text": txt,
                 "def_pct": round(d_pct, 2), "grow_pct": round(g_pct, 2),
                 "spread": round(spread, 2),
-                "def_inflow_n": d_in, "def_n": len(dfs),
+                "def_inflow_n": d_in, "def_flow_n": len(d_flow), "def_n": len(dfs),
                 "def_flow_avg": round(d_flow_avg, 1) if d_flow_avg is not None else None}
 
     strong = [it for it in items if it["is_strong"]]
@@ -834,14 +862,23 @@ def watchlist_run():
     alerts = [it for it in focus if it["alert"]]
     alerts.sort(key=lambda x: (x["alert"] != "danger",
                                 x["pct"] if x["pct"] is not None else 0))
-    return {"time": datetime.now().strftime("%H:%M:%S"),
+    quote_time = max((it["quote_time"] for it in items if it["quote_time"]), default=None)
+    latest_day = quote_time[:10] if quote_time else None
+    completed_day = latest_day
+    if latest_day == today and now.hour < 15:
+        completed_day = next((sn["previous_session"] for sn in snaps.values() if sn.get("previous_session")), None)
+    flow_n = sum(it["main_pct"] is not None for it in items)
+    return {"time": market_now().strftime("%H:%M:%S"),
+            "quote_time": quote_time, "completed_day": completed_day,
+            "live_session": bool(current) and "09:30" <= now.strftime("%H:%M") < "15:00",
+            "current_n": len(current), "trend_n": sum(it["trend_label"] != "数据不足" for it in items),
             "items": items, "sectors": sector_list,
             "strong": strong, "strong_n": len(strong), "total_n": len(items),
             "focus": focus, "focus_n": len(focus),
             "risk": risk,
             "alerts": alerts, "alert_n": len(alerts),
             "danger_n": sum(1 for a in alerts if a["alert"] == "danger"),
-            "flow_ok": bool(flows)}
+            "flow_ok": flow_n > 0, "flow_n": flow_n}
 
 
 PAGE = """<!DOCTYPE html>
@@ -1100,8 +1137,8 @@ button:hover { opacity:.9; } button:disabled { opacity:.5; cursor:wait; }
 </style></head><body>
 <h1>涨跌预测台 · 六股</h1>
 <p class="sub">特征: 主力净流入 / 特大单净流入 / 板块涨跌 / 自身涨跌 ·
-多通道: 通达信分笔(主) + 腾讯量能校验 + 东财官方对照 + 全同业板块二通道 ·
-高置信(≥60%)才给买卖建议, 否则观望 · 概率仅供研究, 非投资建议</p>
+多通道: 通达信分笔、日线成交量校验、东财资金流对照 ·
+留出验证未超过截时方向基线时显示观望 · 概率仅供研究, 非投资建议</p>
 <div class="layout">
 <div class="wlCol">
   <div class="wlpanel">
@@ -1129,8 +1166,8 @@ button:hover { opacity:.9; } button:disabled { opacity:.5; cursor:wait; }
 <div class="bar">
   <label>模式</label>
   <select id="mode"><option value="live">实时(今天)</option>
-    <option value="backtest" selected>回测(历史日)</option></select>
-  <input type="date" id="date" value="2026-07-17">
+    <option value="backtest">回测(历史日)</option></select>
+  <input type="date" id="date">
   <span id="cutwrap"><label>时点</label>
   <select id="cutoff">__CUTOFF_OPTS__</select></span>
   <label>股票</label>
@@ -1160,9 +1197,13 @@ const $ = id => document.getElementById(id);
 $('mode').onchange = () => { const live = $('mode').value === 'live';
   $('date').style.display = live ? 'none' : '';
   $('cutwrap').style.display = live ? 'none' : ''; };
+$('mode').onchange();
+let userSelectedMode = false;
+$('mode').addEventListener('change', () => { userSelectedMode = true; });
 function pct(v) { return (v*100).toFixed(0) + '%'; }
 function sgn(v, suf) { return (v>0?'+':'') + v.toFixed(2) + (suf||''); }
 function cls(v) { return v>0 ? 'pos' : (v<0 ? 'neg' : ''); }
+const stockNames = Object.fromEntries(__STOCK_NAMES__);
 function card(r) {
   const badgeCls = r.advice.startsWith('买') ? 'b-buy' :
                    (r.advice.startsWith('卖') ? 'b-sell' : 'b-hold');
@@ -1172,14 +1213,14 @@ function card(r) {
     `${sgn(r.actual.pct,'%')}</b> [${r.actual.cls}] ${r.actual.hit3?'✓命中':'✗未中'}</div>`;
   const warn = r.warning ? `<div class="warn">⚠️ ${r.warning}</div>` : '';
   return `<div class="card">
-  <h2>${r.name} <span style="color:var(--muted);font-size:.8rem">${r.code}</span>
+  <h2>${stockNames[r.code] || r.name} <span style="color:var(--muted);font-size:.8rem">${r.code}</span>
       <span class="badge ${badgeCls}" style="float:right">${r.advice}</span></h2>
   <div class="meta">${r.date} · ${r.cutoff}时点 · 行业${r.industry} ·
-      板块代理: ${r.proxies.join('/')}</div>
+      板块代理: ${r.proxies.join('/')}（训练窗前按同业样本成交额选取）</div>
   <div class="probs">
-    <div class="pb buy"><b>${pct(p.buy)}</b>买(&gt;+${r.thr}%)</div>
-    <div class="pb"><b>${pct(p.hold)}</b>观望(±${r.thr}%)</div>
-    <div class="pb sell"><b>${pct(p.sell)}</b>卖(&lt;-${r.thr}%)</div>
+    <div class="pb buy"><b>${pct(p.buy)}</b>显著涨(&gt;+${r.thr}%)</div>
+    <div class="pb"><b>${pct(p.hold)}</b>震荡(±${r.thr}%)</div>
+    <div class="pb sell"><b>${pct(p.sell)}</b>显著跌(&lt;-${r.thr}%)</div>
   </div>
   <div class="feats">
     <div class="ft">主力净流入<b class="${cls(f.main)}">${sgn(f.main,'亿')}</b></div>
@@ -1192,19 +1233,22 @@ function card(r) {
     <span style="color:var(--muted);font-size:.78rem">(±1σ ${sgn(r.band[0])}~${sgn(r.band[1])}%)</span>
     · 收涨概率 <b>${pct(r.prob_up)}</b></div>
   ${actual}
-  <div class="diag">训练${m.n_train}天 acc=${pct(m.acc_insample)} R²=${m.r2} ·
+  <div class="diag">训练 ${m.n_train} 天 · 样本内命中 ${pct(m.acc_insample)} · 样本内 R²=${m.r2} ·
     r: 板块${m.corrs.board} 主力${m.corrs.main} 特大${m.corrs.super} 自身${m.corrs.self}</div>
+  <div class="diag">${m.validation ? `收涨方向时间留出 ${m.validation.from} 至 ${m.validation.to}（${m.validation.n}天） · 命中 ${pct(m.validation.accuracy)} · 截时方向基线 ${pct(m.validation.baseline)} · Brier ${m.validation.brier} · 三分类命中 ${pct(m.validation.accuracy3)}（截时基线 ${pct(m.validation.baseline3)}）` : "收涨方向留出样本不足"}</div>
   <div class="diag">${quality(r.quality)}</div>
   </div>`;
 }
 function quality(q) {
   if (!q) return '';
   let parts = [`分笔${q.ticks}笔 ${q.coverage}`];
+  const membership = q.industry_membership;
+  if (membership) parts.push(`行业快照 ${membership.snapshot} · 选股截至 ${membership.anchor}${membership.point_in_time ? '' : '（早期快照缺失，仅供研究）'}`);
   if (q.vol_ratio !== undefined)
-    parts.push(`量校验(vs腾讯) ${(q.vol_ratio*100).toFixed(1)}% ${q.vol_ok?'✓':'⚠️缺漏'}`);
+    parts.push(`量校验(vs日线) ${(q.vol_ratio*100).toFixed(1)}% ${q.vol_ok?'✓':'⚠️缺漏'}`);
   if (typeof q.em_check === 'object')
     parts.push(`东财对照[${q.em_check.scope}] 主力${sgn(q.em_check.main,'亿')} `+
-      `特大${sgn(q.em_check.super,'亿')} 方向${q.em_direction_agree?'一致✓':'分歧⚠️'}`);
+      `特大${sgn(q.em_check.super,'亿')} ${q.em_direction_agree === undefined ? '时段不同，仅供参考' : (q.em_direction_agree?'方向一致✓':'方向分歧⚠️')}`);
   else parts.push(q.em_check);
   if (q.board_peers_avg !== undefined)
     parts.push(`板块二通道(全同业均值) ${sgn(q.board_peers_avg,'%')} `+
@@ -1273,6 +1317,7 @@ function resStyle(score) {
   return ['rb-weak', '预测失效'];
 }
 function condRow(c) {
+  if (c.met === null) return `<div class="cond"><span>· ${c.name}</span><span class="pts">依据不足 · 未计分</span></div>`;
   const icon = c.met ? (c.pts > 0 ? '✓' : '⚠') : '·';
   const vc = c.met ? (c.pts > 0 ? 'pos' : 'neg') : '';
   return `<div class="cond"><span>${icon} ${c.name}</span>`+
@@ -1287,16 +1332,16 @@ function resMini(s, e) {
   const gapFlag = e.gap_up ? (e.below_open ? ' · 高开已回落' : ' · 高开维持') :
                   (e.gap_up === false ? ' · 低开' : '');
   return `<div class="resmini">
-    <h3>${s.name}<span class="b ${badgeCls}">${s.advice}</span></h3>
+    <h3>${e.name}<span class="b ${badgeCls}">${s.advice}</span></h3>
     <div class="row"><span>${e.branch}</span><span>${s.code}</span></div>
-    <div class="row"><span>买${pct(p.buy)}/望${pct(p.hold)}/卖${pct(p.sell)}</span></div>
+    <div class="row"><span>显著涨${pct(p.buy)}/震荡${pct(p.hold)}/显著跌${pct(p.sell)}</span></div>
     <div class="row"><span>板块<b class="${cls(f.board)}">${sgn(f.board,'%')}</b></span>
       <span>主力<b class="${cls(f.main)}">${sgn(f.main,'亿')}</b></span></div>
     <div class="flag">${vwapFlag}${gapFlag}</div>
   </div>`;
 }
 function resonanceCard(d) {
-  const [bandCls, bandLabel] = resStyle(d.score);
+  const [bandCls, bandLabel] = d.signal_eligible ? resStyle(d.score) : ['rb-mix', d.band];
   const condHtml = d.conds.map(condRow).join('');
   const idxHtml = Object.entries(d.indices || {}).map(([k, v]) =>
     `${k} ${sgn(v, '%')}`).join(' · ') || '指数数据不可用(不计入大盘一项评分)';
@@ -1357,7 +1402,7 @@ function continuationCard(d) {
     `${d.actual.ret_close===null?'—':sgn(d.actual.ret_close,'%')} · `+
     `最大上冲 ${sgn(d.actual.mfe,'%')} · 最大回撤 ${sgn(d.actual.mae,'%')}</div>`;
   return `<div class="contcard ${contClass(d.score)}">
-    <div class="conthead"><h3>${d.name} <span class="meta">${d.code}</span></h3>
+    <div class="conthead"><h3>${stockNames[d.code] || d.name} <span class="meta">${d.code}</span></h3>
       <div class="scorebox"><b>${d.score}</b><span>/100</span></div></div>
     <div class="contstate">${d.state} · ${d.date} ${d.cutoff}时点 · `+
       `概率可靠度：${d.probability_quality}</div>
@@ -1534,7 +1579,7 @@ function topCard(d) {
     `（${sgn(md.actual.pct,'%')}）</div>`;
   const mdSnap = md && md.snap ? ` · 3日顶≈压力位 ${md.snap.price.toFixed(2)}（${md.snap.tags.join('/')}）` : '';
   return `<div class="contcard ${envCls}">
-    <div class="conthead"><h3>${d.name} <span class="meta">${d.code}</span></h3>
+    <div class="conthead"><h3>${stockNames[d.code] || d.name} <span class="meta">${d.code}</span></h3>
       <div class="scorebox"><b>${d.price.toFixed(2)}</b><span class="${cls(d.self_pct)}">${sgn(d.self_pct,'%')}</span></div></div>
     <div class="contstate">${d.date} ${d.cutoff}时点 · 涨停 ${d.limit_up.toFixed(2)} · 环境${d.env.stance}`+
     `${d.trend?` · MA20${d.trend.side==='above'?'上方':'下方'} <b class="${cls(d.trend.dist_pct)}">${sgn(d.trend.dist_pct,'%')}</b>`:''}</div>
@@ -1589,7 +1634,7 @@ function wlSectorRow(s) {
   return `<div class="wlsector">
     <span class="wlsector-name">${s.branch}</span>
     <span class="wlsector-score" style="color:${s.avg_score>=7?'var(--up)':(s.avg_score>=4?'#B8860B':'var(--dn)')}">${s.avg_score.toFixed(1)}</span>
-    <span class="wlsector-meta">${strongTxt} · 均涨${pctTxt} · 资金流入${s.inflow_n}/${s.n}</span>
+    <span class="wlsector-meta">${strongTxt} · 均涨${pctTxt} · ${s.flow_n ? `资金流入${s.inflow_n}/${s.flow_n}（有资金数据）` : '资金数据缺'}</span>
   </div>`;
 }
 // 赛道列表折叠: 默认只显示最强的一个, 避免14条赛道把下面的强势榜/个股列表挤出视野。
@@ -1626,7 +1671,7 @@ function wlStrongRow(it) {
   const flowTxt = it.main_pct!=null
     ? `资金${sgn(it.main_pct,'%')}` : it.flow_label;
   return `<div class="wlstrongrow">
-    <div class="wlstrongscore">${it.score.toFixed(1)}</div>
+    <div class="wlstrongscore">${it.quote_current ? it.score.toFixed(1) : "—"}</div>
     <div class="wlstrongmain">
       <div class="wlstrongname">${it.name}<span class="wlbranch">${it.branch}</span></div>
       <div class="wlstrongmeta">${it.is_main_wave?'⚡主升浪':it.trend_label} · ${flowTxt} ·
@@ -1648,13 +1693,13 @@ function wlRiskBox(d) {
     <div class="nums">红利 <b class="${cls(r.def_pct)}">${sgn(r.def_pct,'%')}</b> ·
       成长 <b class="${cls(r.grow_pct)}">${sgn(r.grow_pct,'%')}</b> ·
       剪刀差 <b class="${cls(r.spread)}">${sgn(r.spread,'%')}</b> ·
-      流入 <b>${r.def_inflow_n}/${r.def_n}</b> · ${flow}</div>
+      流入 <b>${r.def_flow_n ? `${r.def_inflow_n}/${r.def_flow_n}（有资金数据）` : '未知'}</b> · ${flow}</div>
   </div>`;
 }
 function wlAlertBox(d) {
   if (!d.alerts || !d.alerts.length)
     return `<div class="wlfocusbox"><div class="wlfocustitle">
-      <span>✅ 重点监视 · 无告警</span>
+      <span>${d.focus.some(it => !it.quote_current) ? "重点行情不全 · 已覆盖标的无告警" : "✅ 重点监视 · 无告警"}</span>
       <small>阈值 跌3%警戒 / 跌5%严重 / 自高点回撤5%</small></div></div>`;
   const onlyWarn = d.danger_n === 0;
   const rows = d.alerts.map(it => `<div class="wlalertrow ${it.alert}">
@@ -1701,7 +1746,7 @@ const SHAPE_CLS = {'突破冲高成功':'s-break','继续强势':'s-strong','多
 function shapeTag(it) {
   if (!it.shape) return '';
   const c = SHAPE_CLS[it.shape] || 's-wait';
-  const n = (it.shape_n === null || it.shape_n === undefined) ? '' : ` ${it.shape_n}/5`;
+  const n = (it.shape_n === null || it.shape_n === undefined) ? '' : ` ${it.shape_n}/${it.shape_available}`;
   const t = it.shape_note ? ` title="${it.shape_note}"` : '';
   return `<span class="shape ${c}${it.shape_partial?' partial':''}"${t}>${it.shape}${n}</span>`;
 }
@@ -1741,14 +1786,14 @@ function wlRow(it) {
   const metChips = (it.conds||[]).filter(c => c.met).map(c =>
     `<span class="wltag ${c.pts>0?'up':'dn'}">${c.name} ${c.pts>0?'+':''}${c.pts}</span>`).join('');
   const shapeHtml = (it.shape_conds||[]).map(c =>
-    `<div class="cond"><span>${c.met?'✓':'·'} ${c.name}</span></div>`).join('');
+    `<div class="cond"><span>${c.met === null ? '缺' : (c.met?'✓':'·')} ${c.name}</span></div>`).join('');
   const rowCls = (it.is_strong?' strong':'') + (it.is_focus?' focus':'')
     + (it.alert==='danger'?' alertdanger':(it.alert==='warn'?' alertwarn':''));
   return `<div class="wlrow${rowCls}">
     <div class="wlline">
-      <div class="wlscore ${scoreCls(it.score)}">${it.score.toFixed(1)}</div>
+      <div class="wlscore ${scoreCls(it.score)}">${it.quote_current ? it.score.toFixed(1) : "—"}</div>
       <div class="wlnamecell"><div class="wlname">${it.name}${it.is_focus?'<span class="focustag">重点</span>':''}<span class="wlbranch">${it.branch}</span></div>
-        <div class="wlbranch" style="margin:0">${it.code}</div></div>
+        <div class="wlbranch" style="margin:0">${it.code} · ${it.quote_source || ""} ${it.quote_time || "行情缺失"}${it.quote_current ? "" : "（无有效现行情）"}</div></div>
       <div class="wlcell wlpct ${cls(it.pct)}">${pctTxt}</div>
       <div class="wlcell">${px}</div>
       ${wlTrendCell(it.chg_6s)}
@@ -1774,11 +1819,18 @@ const WL_HDR = `<div class="wlhdrrow"><span>评分</span><span>股票</span><spa
 const _wlNotified = {};
 function notifyAlerts(d) {
   const fresh = [];
-  for (const it of (d.alerts || [])) {
-    if (_wlNotified[it.code] !== it.alert) { fresh.push(it); _wlNotified[it.code] = it.alert; }
-  }
-  for (const code of Object.keys(_wlNotified)) {
-    if (!(d.alerts || []).some(a => a.code === code)) delete _wlNotified[code];  // 已恢复
+  for (const it of d.focus) {
+    if (!it.quote_current) continue;
+    if (!it.alert) {
+      delete _wlNotified[it.code];
+      continue;
+    }
+    const day = it.quote_time.slice(0, 10);
+    const prev = _wlNotified[it.code];
+    if (!prev || prev.day !== day || (prev.level === 'warn' && it.alert === 'danger')) {
+      fresh.push(it);
+    }
+    _wlNotified[it.code] = {day, level: it.alert};
   }
   if (!fresh.length) return;
   const body = fresh.map(x => `${x.name} ${sgn(x.pct,'%')} (${x.alert_reason})`).join(String.fromCharCode(10));
@@ -1816,7 +1868,12 @@ async function refreshWatchlist() {
   _wlBusy = true;
   try {
     const d = await apiJson('/api/watchlist', _wlLastData ? 8000 : 45000, false);
-    $('wlStatus').textContent = `更新于 ${d.time}`;
+    $('wlStatus').textContent = `最新行情 ${d.quote_time || "未知"} · 报价 ${d.current_n}/${d.total_n} · 趋势 ${d.trend_n}/${d.total_n} · 资金 ${d.flow_n}/${d.total_n} · 页面刷新 ${d.time}`;
+    if (!$('date').value && d.completed_day) $('date').value = d.completed_day;
+    if (!_wlLastData && !userSelectedMode && !d.live_session && d.completed_day) {
+      $('mode').value = 'backtest';
+      $('mode').onchange();
+    }
     _wlLastData = d;
     $('wlRisk').innerHTML = wlRiskBox(d);
     $('wlAlerts').innerHTML = wlAlertBox(d);
@@ -1829,7 +1886,8 @@ async function refreshWatchlist() {
     $('wlListHead').textContent = `全部 ${d.total_n} 只 · 按评分降序 · 价格/走势每3秒刷新, 资金流每30秒更新`;
     $('wlList').innerHTML = WL_HDR + d.items.map(wlRow).join('');
   } catch (e) {
-    $('wlStatus').textContent = `刷新失败: ${e.message}`;
+    const last = _wlLastData ? ` · 保留上次快照 ${_wlLastData.quote_time}` : '';
+    $('wlStatus').textContent = `刷新失败: ${e.message}${last}`;
   } finally { _wlBusy = false; }
 }
 function wlStart() {
@@ -1855,6 +1913,7 @@ PAGE = (PAGE
             f'<option{" selected" if c == "10:30" else ""}>{c}</option>' for c in CUTOFFS))
         .replace("__STOCK_OPTS__", "".join(
             f'<option value="{c}">{n}({c})</option>' for c, n in STOCKS))
+        .replace("__STOCK_NAMES__", json.dumps(STOCKS, ensure_ascii=False))
         .replace("__ALL_CODES__", json.dumps([c for c, _ in STOCKS]))
         .replace("__RES_CODES__", json.dumps([c for c, _, _ in RES_STOCKS])))
 
@@ -1867,6 +1926,7 @@ class Handler(BaseHTTPRequestHandler):
         data = body.encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", ctype)
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         try:
@@ -1887,7 +1947,7 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/api/health":
             self._send(json.dumps({
                 "ok": True, "pid": os.getpid(),
-                "time": datetime.now().isoformat(timespec="seconds")
+                "time": market_now().isoformat(timespec="seconds")
             }, ensure_ascii=False))
             return
         if u.path == "/":
@@ -1904,32 +1964,56 @@ class Handler(BaseHTTPRequestHandler):
                 traceback.print_exc()
                 self._send_error(e)
             return
-        q = parse_qs(u.query)
+        q = parse_qs(u.query, keep_blank_values=True)
+        if "date" in q and not q["date"][0]:
+            self._send(json.dumps({"error": "请选择回测交易日"}, ensure_ascii=False), status=400)
+            return
         date = (q.get("date") or [None])[0] or None
         cutoff = (q.get("cutoff") or [None])[0]
         if not cutoff:
             if date:
                 cutoff = "10:30"
             else:  # 实时: 用当前时刻(收盘后按15:00算), 训练窗同口径
-                now = datetime.now().strftime("%H:%M")
+                now = market_now().strftime("%H:%M")
                 if "11:30" < now < "13:00":
                     cutoff = "11:30"       # 午休期间使用上午收盘快照
                 elif now > "15:00":
                     cutoff = "15:00"       # 收盘后使用全天快照
                 else:
                     cutoff = now
+        now = market_now()
+        if date:
+            try:
+                if datetime.strptime(date, "%Y-%m-%d").date().isoformat() != date:
+                    raise ValueError
+            except ValueError:
+                self._send(json.dumps({"error": "日期格式应为 YYYY-MM-DD"}, ensure_ascii=False), status=400)
+                return
+        if date and (date > now.date().isoformat() or
+                     (date == now.date().isoformat() and now.strftime("%H:%M") < "15:00")):
+            self._send(json.dumps({"error": "回测需要已收盘的交易日，盘中请使用实时模式"}, ensure_ascii=False), status=400)
+            return
+        if (len(cutoff) != 5 or cutoff[2] != ":" or not cutoff.replace(":", "").isdigit()
+                or cutoff[3:] > "59" or not ("09:30" <= cutoff <= "11:30" or "13:00" <= cutoff <= "15:00")
+                or (not date and cutoff > now.strftime("%H:%M"))):
+            self._send(json.dumps({"error": "请选择已到达的有效交易时点"}, ensure_ascii=False), status=400)
+            return
+        if cutoff == "15:00" and u.path in ("/api/top", "/api/continuation", "/api/continuation_group"):
+            self._send(json.dumps({"error": "当日已收盘，请选择收盘前的时点回看分析"}, ensure_ascii=False), status=400)
+            return
+        cacheable = bool(date and date < now.date().isoformat())
         if u.path == "/api/resonance":
             reskey = (date, cutoff)
-            if date and reskey in _rescache:
+            if cacheable and reskey in _rescache:
                 self._send(json.dumps(_rescache[reskey], ensure_ascii=False))
                 return
             try:
                 with _lock:
-                    if date and reskey in _rescache:
+                    if cacheable and reskey in _rescache:
                         result = _rescache[reskey]
                     else:
                         result = resonance_run(date, cutoff)
-                        if date:
+                        if cacheable:
                             _rescache[reskey] = result
                 self._send(json.dumps(result, ensure_ascii=False))
             except ValueError as e:
@@ -1940,16 +2024,16 @@ class Handler(BaseHTTPRequestHandler):
             return
         if u.path == "/api/continuation_group":
             key = (date, cutoff)
-            if date and key in _contgroupcache:
+            if cacheable and key in _contgroupcache:
                 self._send(json.dumps(_contgroupcache[key], ensure_ascii=False))
                 return
             try:
                 with _lock:
-                    if date and key in _contgroupcache:
+                    if cacheable and key in _contgroupcache:
                         result = _contgroupcache[key]
                     else:
                         result = continuation_group_run(date, cutoff)
-                        if date:
+                        if cacheable:
                             _contgroupcache[key] = result
                 self._send(json.dumps(result, ensure_ascii=False))
             except ValueError as e:
@@ -1968,17 +2052,17 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 train = 240
             key = (code, date, cutoff, train)
-            if date and key in _topcache:
+            if cacheable and key in _topcache:
                 self._send(json.dumps(_topcache[key], ensure_ascii=False))
                 return
             try:
                 with _lock:
-                    if date and key in _topcache:
+                    if cacheable and key in _topcache:
                         result = _topcache[key]
                     else:
                         result = top_forecast(code, date, cutoff, train,
                                               progress=lambda m: print(f"  {m}"))
-                        if date:
+                        if cacheable and (result.get("multiday") or {}).get("actual"):
                             _topcache[key] = result
                 self._send(json.dumps(result, ensure_ascii=False))
             except ValueError as e:
@@ -1989,12 +2073,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         if u.path == "/api/continuation":
             key = (code, date, cutoff)
-            if date and key in _contcache:
+            if cacheable and key in _contcache:
                 self._send(json.dumps(_contcache[key], ensure_ascii=False))
                 return
             try:
                 with _lock:
-                    if date and key in _contcache:
+                    if cacheable and key in _contcache:
                         result = _contcache[key]
                     else:
                         # 复用原预测器的板块代理口径，为延续评分补充行业环境。
@@ -2003,11 +2087,11 @@ class Handler(BaseHTTPRequestHandler):
                         result = continuation_run(
                             code, date, cutoff,
                             board_pct=base["features"]["board"],
-                            indices=_index_pcts(date))
+                            indices=index_snapshot(date, cutoff))
                         result["base_prediction"] = {
                             "prob_up": base["prob_up"], "advice": base["advice"],
                             "board_pct": base["features"]["board"]}
-                        if date:
+                        if cacheable:
                             _contcache[key] = result
                 self._send(json.dumps(result, ensure_ascii=False))
             except ValueError as e:
@@ -2017,17 +2101,17 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_error(e)
             return
         key = (code, date, cutoff)
-        if date and key in _cache:
+        if cacheable and key in _cache:
             self._send(json.dumps(_cache[key], ensure_ascii=False))
             return
         try:
             with _lock:
-                if date and key in _cache:
+                if cacheable and key in _cache:
                     result = _cache[key]
                 else:
                     result = run_prediction(code, date, cutoff,
                                             progress=lambda m: print(f"  {m}"))
-                    if date:
+                    if cacheable:
                         _cache[key] = result
             self._send(json.dumps(result, ensure_ascii=False))
         except ValueError as e:

@@ -26,6 +26,13 @@ import os
 import socket
 import sys
 import time
+import tempfile
+from bisect import bisect_right
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
+from datetime import datetime, timedelta, timezone
+from functools import lru_cache
+from pathlib import Path
 
 import requests
 
@@ -42,6 +49,7 @@ TDX_SERVERS = [("115.238.56.198", 7709), ("115.238.90.165", 7709),
                ("116.205.163.254", 7709), ("121.36.225.169", 7709)]
 CACHE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache_predict")
 os.makedirs(CACHE, exist_ok=True)
+INDUSTRY_HISTORY = Path(__file__).resolve().parent / "references" / "tdx-industry"
 
 S = requests.Session()
 S.trust_env = False  # 绕过系统代理
@@ -51,45 +59,190 @@ class RemoteDataError(RuntimeError):
     """远端行情不可用，且没有可用的本地缓存。"""
 
 
+MARKET_TZ = timezone(timedelta(hours=8))
+
+
+def market_now():
+    return datetime.now(MARKET_TZ)
+
+
+def quote_stamp(raw):
+    try:
+        return datetime.strptime(raw, "%Y%m%d%H%M%S").replace(tzinfo=MARKET_TZ)
+    except (ValueError, TypeError):
+        return None
+
+
+def quote_current(stamp, now):
+    if not stamp or stamp.date() != now.date() or stamp > now + timedelta(minutes=1):
+        return False
+    hm = now.strftime("%H:%M")
+    end = "11:30" if "11:30" < hm < "13:00" else min(hm, "15:00")
+    hour, minute = map(int, end.split(":"))
+    return stamp >= now.replace(hour=hour, minute=minute, second=0, microsecond=0) - timedelta(minutes=3)
+
+
+def live_trade_date(q):
+    now = market_now()
+    if not q or not quote_current(quote_stamp(q.get("stamp")), now):
+        raise RemoteDataError(f"缺少当日有效行情，行情时间 {(q or {}).get('stamp') or '未知'}")
+    return now.date().isoformat()
+
+
+@lru_cache(maxsize=32)
+def previous_session(asof):
+    # 指数交易日涵盖周末、节假日及个股停牌；只请求目标日期之前的已完成日线。
+    end = (datetime.fromisoformat(asof) - timedelta(days=1)).date().isoformat()
+    try:
+        bars = dated_bars("sh000001", end)
+        return bars[-1][0]
+    except (requests.RequestException, KeyError, IndexError, TypeError, ValueError) as exc:
+        raise RemoteDataError("无法核实上一交易日") from exc
+
+
+def sina_daily(symbol, n, fq=""):
+    r = S.get("https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData",
+              params={"symbol": symbol, "scale": 240, "ma": "no", "datalen": n},
+              headers={"User-Agent": UA}, timeout=(3, 8))
+    r.raise_for_status()
+    rows = r.json()
+    factors, effective = [], []
+    if fq:
+        r = S.get(f"https://finance.sina.com.cn/realstock/company/{symbol}/qfq.js",
+                  headers={"User-Agent": UA}, timeout=(3, 6))
+        r.raise_for_status()
+        prefix_text = f"var {symbol}qfq="
+        if not r.text.lstrip().startswith(prefix_text):
+            raise ValueError("新浪复权因子标的不符")
+        payload, _ = json.JSONDecoder().raw_decode(r.text.lstrip()[len(prefix_text):])
+        factors = sorted((f["d"], float(f["f"])) for f in payload["data"])
+        if not factors or factors[-1][1] != 1 or any(not math.isfinite(f) or f <= 0 for _, f in factors):
+            raise ValueError("新浪复权因子异常")
+        effective = [d for d, _ in factors]
+    bars = []
+    for row in rows:
+        day = row["day"]
+        factor = 1.0
+        if factors:
+            i = bisect_right(effective, day) - 1
+            if i < 0:
+                raise ValueError("新浪复权因子未覆盖历史日期")
+            factor = factors[i][1]
+        prices = [float(row[k]) / factor for k in ("open", "close", "high", "low")]
+        volume = float(row["volume"]) / (1 if symbol.startswith("sh688") else 100)
+        bars.append([day, *prices, volume])
+    return bars
+
+
+def em_daily(symbol, n, fq, end):
+    market = int(symbol.startswith("sh"))
+    r = S.get("https://push2his.eastmoney.com/api/qt/stock/kline/get",
+              params={"secid": f"{market}.{symbol[2:]}", "klt": 101, "fqt": int(fq == "qfq"),
+                      "end": end.replace("-", ""), "lmt": n, "fields1": "f1,f2,f3,f4,f5,f6",
+                      "fields2": "f51,f52,f53,f54,f55,f56,f57"},
+              headers={"User-Agent": UA, "Referer": "https://quote.eastmoney.com/"}, timeout=(3, 8))
+    r.raise_for_status()
+    payload = r.json()
+    data = payload["data"]
+    if payload.get("rc") != 0 or not data or data.get("code") != symbol[2:] or data.get("market") != market:
+        raise ValueError("东财日线缺失或标的不符")
+    bars = [row.split(",") for row in data.get("klines", [])]
+    if symbol.startswith("sh688"):
+        for bar in bars:
+            bar[5] = str(float(bar[5]) * 100)  # 维持现有科创板日线接口的股数口径
+    return bars
+
+
+def validate_bars(bars):
+    dates = []
+    for row in bars:
+        if len(row) < 6:
+            raise ValueError("日线字段缺失")
+        dates.append(datetime.strptime(row[0], "%Y-%m-%d").date())
+        op, close, high, low, vol = map(float, row[1:6])
+        if (not all(map(math.isfinite, (op, close, high, low, vol)))
+                or not (0 < low <= min(op, close) <= max(op, close) <= high) or vol < 0):
+            raise ValueError("日线价格或成交量异常")
+    if dates != sorted(set(dates)):
+        raise ValueError("日线乱序或日期重复")
+    return bars
+
+
+@lru_cache(maxsize=4096)
+def dated_bars(symbol, end):
+    # 限定结束日后取数，供交易日核验及回测代理股选择；复用相同的历史请求。
+    try:
+        bars = em_daily(symbol, 5, "", end)
+    except (requests.RequestException, KeyError, IndexError, TypeError, ValueError):
+        age = (market_now().date() - datetime.fromisoformat(end).date()).days
+        raw = sina_daily(symbol, min(1023, max(12, age + 12)))
+        bars = [row for row in raw if row[0] <= end][-5:]
+    if bars and bars[-1][0] > end:
+        raise ValueError("历史日线日期异常")
+    return validate_bars(bars)
+
+
+def require_history(dates, asof):
+    prev = previous_session(asof)
+    if prev not in dates:
+        raise RemoteDataError(f"日线未覆盖上一交易日 {prev}（数据截至 {max(dates, default='未知')}）")
+
+
+@contextmanager
+def atomic_cache(path, mode="w", **kwargs):
+    fd, tmp = tempfile.mkstemp(dir=CACHE)
+    try:
+        with os.fdopen(fd, mode, **kwargs) as f:
+            yield f
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
 def _kline_cache_path(code, n, fq):
     suffix = fq or "raw"
     return os.path.join(CACHE, f"tencent_kline_{prefix(code)}{code}_{suffix}_{n}.json")
 
 
 def _tencent_kline_bars(code, n=90, fq="qfq"):
-    """腾讯日K：短重试后回退最近一次成功缓存。"""
+    """日线按腾讯、东财、新浪及通过校验的本地缓存依次读取。"""
     p = prefix(code)
     url = f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={p}{code},day,,,{n},{fq}"
     cache_path = _kline_cache_path(code, n, fq)
     last_error = None
-    for attempt in range(3):
+    for source in ("腾讯", "东财", "新浪"):
         try:
-            response = S.get(url, headers={"User-Agent": UA}, timeout=(5, 15))
-            response.raise_for_status()
-            payload = response.json()
-            stock_data = payload["data"][f"{p}{code}"]
-            bars = stock_data.get("qfqday") or stock_data.get("day")
+            if source == "腾讯":
+                response = S.get(url, headers={"User-Agent": UA}, timeout=(3, 8))
+                response.raise_for_status()
+                stock = response.json()["data"][f"{p}{code}"]
+                bars = (stock.get(f"{fq}day") if fq else None) or stock.get("day")
+            elif source == "新浪":
+                bars = sina_daily(p + code, n, fq)
+            else:
+                bars = em_daily(p + code, n, fq, market_now().date().isoformat())
             if not bars:
                 raise ValueError("返回中没有日K数据")
-            tmp_path = cache_path + ".tmp"
-            with open(tmp_path, "w", encoding="utf-8") as f:
+            validate_bars(bars)
+            with atomic_cache(cache_path, encoding="utf-8") as f:
                 json.dump(bars, f, ensure_ascii=False)
-            os.replace(tmp_path, cache_path)
             return bars
-        except (requests.RequestException, KeyError, TypeError, ValueError) as exc:
+        except (requests.RequestException, KeyError, IndexError, TypeError, ValueError) as exc:
             last_error = exc
-            if attempt < 2:
-                time.sleep(0.5 * (attempt + 1))
 
     try:
         with open(cache_path, encoding="utf-8") as f:
-            bars = json.load(f)
+            bars = validate_bars(json.load(f))
+        fetched = datetime.fromtimestamp(os.path.getmtime(cache_path), MARKET_TZ)
+        if bars and bars[-1][0] == fetched.date().isoformat() and fetched.hour < 15:
+            bars = bars[:-1]  # 网络中断时不能用盘中缓存的半根日线充当收盘数据
         if bars:
             return bars
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError, IndexError, TypeError):
         pass
     raise RemoteDataError(
-        f"腾讯日K接口暂不可用，且无本地缓存（{code}）：{type(last_error).__name__}: {last_error}"
+        f"腾讯日K接口暂不可用，备用源与日线缓存也不可用（{code}）：{type(last_error).__name__}: {last_error}"
     ) from last_error
 
 
@@ -128,20 +281,21 @@ def tencent_kline(code, n=90, fq="qfq"):
     bars = _tencent_kline_bars(code, n, fq)
     return [(b[0], float(b[2])) for b in bars]
 
-def tencent_realtime(codes):
+def tencent_realtime(codes, attempts=3, timeout=15):
     """实时Level-1行情；五档盘口为腾讯公开快照，可能有秒级延迟。"""
     import time as _time
     out = {}
     for i in range(0, len(codes), 50):
         batch = [prefix(c) + c for c in codes[i:i + 50]]
         r = None
-        for attempt in range(3):
+        for attempt in range(attempts):
             try:
                 r = S.get("https://qt.gtimg.cn/q=" + ",".join(batch),
-                          headers={"User-Agent": UA}, timeout=15)
+                          headers={"User-Agent": UA}, timeout=timeout)
+                r.raise_for_status()
                 break
             except requests.RequestException:
-                if attempt == 2:
+                if attempt + 1 == attempts:
                     raise
                 _time.sleep(2)
         for line in r.content.decode("gbk", "ignore").strip().split(";"):
@@ -151,12 +305,21 @@ def tencent_realtime(codes):
             v = line.split('"')[1].split("~")
             if len(v) < 40:
                 continue
+            stamp = quote_stamp(v[30])
+            if not stamp or key not in batch or v[2] != key[2:]:
+                continue
             def num(i):
                 try:
                     return float(v[i] or 0)
                 except (ValueError, IndexError):
                     return 0.0
 
+            try:
+                required = [float(v[i]) for i in (3, 4, 32)]
+                if min(required[:2]) <= 0 or not all(map(math.isfinite, required)):
+                    continue
+            except ValueError:
+                continue
             bids = [{"price": num(9 + i * 2), "volume": num(10 + i * 2)}
                     for i in range(5)]
             asks = [{"price": num(19 + i * 2), "volume": num(20 + i * 2)}
@@ -187,10 +350,7 @@ def tencent_realtime(codes):
                     vwap = min((cand_shou, cand_gu),
                                key=lambda c: abs(c - cur_p)) if cur_p else cand_shou
             out[key[2:]] = {
-                # qdate: 行情所属交易日(v[30]形如20261008161457)。盘前/休市日它停留在上一交易日,
-                # 此时 price 就是昨收 —— 下游据此判断"实时价"是否真属于今天。
-                "qdate": (f"{v[30][:4]}-{v[30][4:6]}-{v[30][6:8]}"
-                          if len(v) > 30 and len(v[30]) >= 8 and v[30][:8].isdigit() else None),
+                "stamp": v[30], "qdate": stamp.date().isoformat(), "source": "腾讯",
                 "name": v[1], "price": num(3), "last_close": num(4), "open": num(5),
                 "pct": num(32), "high": num(33), "low": num(34),
                 "vol": vol_raw, "amount_wan": amount_wan, "vwap": vwap,
@@ -198,6 +358,73 @@ def tencent_realtime(codes):
                 "bids": bids, "asks": asks, "depth_imbalance": depth_imbalance,
             }
     return out
+
+def sina_quotes(codes):
+    symbols = {prefix(c) + c: c for c in codes}
+    r = S.get("https://hq.sinajs.cn/list=" + ",".join(symbols),
+              headers={"User-Agent": UA, "Referer": "https://finance.sina.com.cn/"}, timeout=(2, 4))
+    r.raise_for_status()
+    quotes = {}
+    for line in r.content.decode("gbk", "replace").splitlines():
+        key, sep, payload = line.partition('="')
+        code = symbols.get(key.strip().removeprefix("var hq_str_"))
+        if not sep or not code:
+            continue
+        v = payload.split('"')[0].split(",")
+        try:
+            op, prev, px, high, low = map(float, v[1:6])
+            shares, yuan = map(float, v[8:10])
+            stamp = datetime.strptime(v[30] + v[31], "%Y-%m-%d%H:%M:%S")
+            if (not all(map(math.isfinite, (op, prev, px, high, low, shares, yuan)))
+                    or min(op, prev, px, low) <= 0 or not low <= px <= high or min(shares, yuan) < 0):
+                continue
+            # 新浪五档挂单量为股；统一为手后再交给页面。
+            def book(start):
+                return [{"price": float(v[i + 1]), "volume": float(v[i]) / 100}
+                        for i in range(start, start + 10, 2)]
+            bids, asks = book(10), book(20)
+            if any(not math.isfinite(x) or x < 0 for level in bids + asks for x in level.values()):
+                continue
+        except (TypeError, IndexError, ValueError):
+            continue
+        bid_vol = sum(level["volume"] for level in bids)
+        ask_vol = sum(level["volume"] for level in asks)
+        total = bid_vol + ask_vol
+        quotes[code] = {
+            "source": "新浪", "stamp": stamp.strftime("%Y%m%d%H%M%S"), "qdate": v[30],
+            "name": v[0], "price": px, "last_close": prev, "open": op,
+            "pct": round((px / prev - 1) * 100, 2), "high": high, "low": low,
+            "vol": shares if code.startswith("688") else shares / 100,
+            "amount_wan": yuan / 10000, "vwap": yuan / shares if shares else None,
+            "turnover": None, "bids": bids, "asks": asks,
+            "depth_imbalance": (bid_vol - ask_vol) / total * 100 if total else None,
+        }
+    return quotes
+
+
+def realtime_quotes(codes):
+    """每批保留腾讯有效行，仅向新浪补查缺失、过期或时间异常的标的。"""
+    quotes = {}
+    for i in range(0, len(codes), 50):
+        batch = codes[i:i + 50]
+        try:
+            primary = tencent_realtime(batch, attempts=1, timeout=(2, 3))
+        except requests.RequestException:
+            primary = {}
+        now = market_now()
+        latest = (now + timedelta(minutes=1)).strftime("%Y%m%d%H%M%S")
+        quotes.update({c: q for c, q in primary.items() if q["stamp"] <= latest})
+        missing = [c for c in batch if not quote_current(quote_stamp(quotes.get(c, {}).get("stamp")), now)]
+        if not missing:
+            continue
+        try:
+            for c, q in sina_quotes(missing).items():
+                if quotes.get(c, {}).get("stamp", "") < q["stamp"] <= latest:
+                    quotes[c] = q
+        except requests.RequestException:
+            pass
+    return quotes
+
 
 def tencent_kline_vol(code, n=90):
     """日K成交量(手, 不复权): {date: vol} — 用于校验分笔完整性 / 算量比均值
@@ -210,7 +437,7 @@ def tencent_kline_vol(code, n=90):
     k = 100.0 if code.startswith("688") else 1.0
     return {b[0]: float(b[5]) / k for b in bars if len(b) > 5}
 
-def em_flow_check(code, date=None):
+def em_flow_check(code, date=None, cutoff="15:00"):
     """东财官方资金流对照通道(可达时). 返回 {main, super, scope} 或 None(被封/超时)"""
     mkt = 1 if prefix(code) == "sh" else 0
     headers = {"User-Agent": UA, "Referer": "https://quote.eastmoney.com/"}
@@ -232,7 +459,10 @@ def em_flow_check(code, date=None):
                               "fields1": "f1,f2,f3,f7",
                               "fields2": "f51,f52,f53,f54,f55,f56"},
                       headers=headers, timeout=4)
-            last = r.json()["data"]["klines"][-1].split(",")
+            day = market_now().date().isoformat()
+            rows = [row.split(",") for row in r.json()["data"]["klines"]]
+            eligible = [row for row in rows if row[0][:10] == day and row[0][11:16] <= cutoff]
+            last = eligible[-1]
             return {"main": round(float(last[1]) / 1e8, 2),
                     "super": round(float(last[5]) / 1e8, 2),
                     "scope": f"官方截至{last[0][-5:]}"}
@@ -240,21 +470,38 @@ def em_flow_check(code, date=None):
         return None
     return None
 
-def tdx_industry_peers(api, code):
-    """下载tdxhy.cfg -> (本股T码, 同行业股票列表[(market,code)])"""
+def _current_industry(api):
+    """刷新行业表，并保留实际观察日的副本供后续回测使用。"""
     fn = os.path.join(CACHE, "tdxhy.cfg")
-    if os.path.exists(fn):
-        raw = open(fn, "rb").read()
+    if os.path.exists(fn) and os.path.getsize(fn) and time.time() - os.path.getmtime(fn) < 86400:
+        with open(fn, "rb") as f:
+            raw = f.read()
     else:
-        raw, offset = b"", 0
+        raw, offset = bytearray(), 0
         while True:
             d = api.get_report_file("tdxhy.cfg", offset)
-            chunk = d.get("chunkdata") if d else None
+            if d is None:
+                raise RemoteDataError("通达信行业表下载中断")
+            chunk = d.get("chunkdata")
             if not chunk:
                 break
-            raw += chunk
+            raw.extend(chunk)
             offset += len(chunk)
-        open(fn, "wb").write(raw)
+        if not any(len(line.split(b"|")) >= 3 for line in raw.splitlines()):
+            raise RemoteDataError("通达信未返回行业表")
+        with atomic_cache(fn, "wb") as f:
+            f.write(raw)
+    observed = market_now().date().isoformat()
+    archive = Path(CACHE) / "industry"
+    archive.mkdir(exist_ok=True)
+    path = archive / f"{observed}.cfg"
+    if not path.exists():
+        with atomic_cache(path, "wb") as f:
+            f.write(raw)
+    return raw
+
+
+def _industry_peers(raw, code):
     tcode, peers = None, []
     rows = []
     for ln in raw.decode("gbk", "ignore").splitlines():
@@ -270,6 +517,54 @@ def tdx_industry_peers(api, code):
             peers.append(c)
     return tcode, peers
 
+def tdx_industry_peers(api, code):
+    return _industry_peers(_current_industry(api), code)
+
+
+def industry_for_window(api, code, anchor, live):
+    """选择训练窗开始前已记录的最近快照，缺少早期快照时明确标为探索性回看。"""
+    if live:
+        try:
+            _current_industry(api)
+        except (OSError, RemoteDataError):
+            pass  # 当前下载中断时仍可使用已归档的历史原件。
+    snapshots = {}
+    for folder in (INDUSTRY_HISTORY, Path(CACHE) / "industry"):
+        for path in folder.glob("????-??-??.cfg"):
+            snapshots.setdefault(path.stem, path)
+    if not snapshots:
+        _current_industry(api)
+        snapshots = {p.stem: p for p in (Path(CACHE) / "industry").glob("????-??-??.cfg")}
+    before = [d for d in snapshots if d <= anchor]
+    observed = max(before) if before else min(snapshots)
+    tcode, peers = _industry_peers(snapshots[observed].read_bytes(), code)
+    return tcode, peers, {"snapshot": observed, "anchor": anchor, "point_in_time": bool(before)}
+
+
+def historical_proxies(peers, end, k=3):
+    """按训练窗开始前5日的收盘价×成交量估算成交额，固定整个窗口的代理股。"""
+    def turnover(code):
+        bars = dated_bars(prefix(code) + code, end)
+        if not bars or bars[-1][0] != end:
+            return 0
+        shares = 1 if code.startswith("688") else 100
+        return sum(float(b[2]) * float(b[5]) * shares for b in bars) / len(bars)
+
+    # 固定等距抽取最多12只同业，仅用训练窗之前的成交数据在样本中排名。
+    # 这样实时及回测用相同候选池，也避免单次预测请求上百次远端历史接口。
+    universe = sorted(set(peers))
+    pool = universe if len(universe) <= 12 else [universe[i * (len(universe) - 1) // 11] for i in range(12)]
+    try:
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            scores = sorted(zip(executor.map(turnover, pool), pool), reverse=True)
+    except (requests.RequestException, KeyError, TypeError, IndexError, ValueError) as exc:
+        raise RemoteDataError("同业历史日线未取全，无法可靠选择板块代理") from exc
+    selected = [code for amount, code in scores if amount > 0][:k]
+    if not selected:
+        raise RemoteDataError("缺少训练窗之前的同业成交额，无法选择板块代理")
+    return selected
+
+
 def pick_board_proxies(code, peers, k=3, return_quotes=False):
     """同行业成交额Top-k作为板块代理股; return_quotes=True 时同时返回全体同业实时行情"""
     q = tencent_realtime(peers[:120])
@@ -284,36 +579,47 @@ def day_ticks(api, code, date_int):
     若把它写成0字节缓存, 之后每次读缓存都直接返回空且永不重试 —— 该日数据就被
     永久"毒化"了, 且完全没有报错征兆。所以只有拿到非空数据才写缓存。"""
     fn = os.path.join(CACHE, f"ticks_{code}_{date_int}.csv")
-    if os.path.exists(fn) and os.path.getsize(fn) > 0:
-        out = [{"time": r[0], "price": float(r[1]), "vol": int(r[2]),
-                "buyorsell": int(r[3])} for r in csv.reader(open(fn, encoding="utf-8"))]
-        out.sort(key=lambda t: t["time"])  # 分页块顺序乱, 必须按时间排序
-        if out:
-            return out
+    immutable = date_int < int(market_now().strftime("%Y%m%d"))
+    if immutable and os.path.exists(fn) and os.path.getsize(fn) > 0:
+        try:
+            with open(fn, encoding="utf-8") as f:
+                out = [{"time": r[0], "price": float(r[1]), "vol": int(r[2]),
+                        "buyorsell": int(r[3])} for r in csv.reader(f)]
+            out.sort(key=lambda t: t["time"])
+            if out and out[0]["time"] <= "09:33" and out[-1]["time"] >= "14:57":
+                return out
+        except (ValueError, IndexError, csv.Error):
+            pass  # 老版本可能写入盘中或不完整的缓存，重新取数。
     out, start = [], 0
     while True:
         chunk = api.get_history_transaction_data(tdx_market(code), code, start, 2000, date_int)
+        if chunk is None:
+            return []
         if not chunk:
             break
-        out.extend(chunk)
+        out[0:0] = chunk
         if len(chunk) < 2000:
             break
         start += len(chunk)
     out.sort(key=lambda t: t["time"])  # 分页块顺序乱, 必须按时间排序
     if not out:
         return []                      # 不写缓存, 留待下次重试
-    tmp = fn + ".tmp"
-    with open(tmp, "w", newline="", encoding="utf-8") as f:
+    if not immutable:
+        return out
+    if out[0]["time"] > "09:33" or out[-1]["time"] < "14:57":
+        return []
+    with atomic_cache(fn, newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         for t in out:
             w.writerow([t["time"], t["price"], t["vol"], t["buyorsell"]])
-    os.replace(tmp, fn)                # 原子替换, 避免写一半被当成完整缓存
     return out
 
 def _today_ticks_from(api, code):
     out, start = [], 0
     while True:
         chunk = api.get_transaction_data(tdx_market(code), code, start, 2000)
+        if chunk is None:
+            return []
         if not chunk:
             break
         out = chunk + out
@@ -323,9 +629,15 @@ def _today_ticks_from(api, code):
     out.sort(key=lambda t: t["time"])
     return out
 
-def today_ticks(api, code):
+def today_ticks(api, code, accept=bool):
     """今日实时分笔(不缓存); 部分服务器不推当日分笔, 取不到时自动换备用服务器"""
-    out = _today_ticks_from(api, code)
+    def read(node):
+        out = _today_ticks_from(node, code)
+        if not accept(out):
+            out = day_ticks(node, code, int(market_now().strftime("%Y%m%d")))
+        return out if accept(out) else []
+
+    out = read(api)
     if out:
         return out
     for ip, port in TDX_SERVERS:
@@ -335,13 +647,49 @@ def today_ticks(api, code):
             alt = TdxHq_API()
             if not alt.connect(ip, port):
                 continue
-            out = _today_ticks_from(alt, code)
-            alt.disconnect()
+            try:
+                out = read(alt)
+            finally:
+                alt.disconnect()
             if out:
                 return out
         except Exception:
             continue
     return []
+
+def live_ticks_at(api, code, quote, cutoff):
+    asof = live_trade_date(quote)
+    end = datetime.fromisoformat(f"{asof}T{cutoff}")
+    earliest = (end - timedelta(minutes=3)).strftime("%H:%M")
+    # 午后刚开盘时，上午收盘仍可能是最近成交。
+    if "13:00" <= cutoff < "13:03":
+        earliest = "11:30"
+
+    def matches(ticks):
+        seen = [t for t in ticks if "09:25" <= t["time"] <= cutoff and t["vol"] > 0]
+        return bool(seen and seen[-1]["time"] >= earliest
+                    and abs(seen[0]["price"] - quote["open"]) <= 0.011)
+
+    ticks = today_ticks(api, code, accept=matches)
+    if not ticks:
+        raise RemoteDataError(f"{code} 缺少与开盘价一致且覆盖 {asof} {cutoff} 的有效分笔")
+    return ticks
+
+
+def proxy_pct_at(api, code, q, cutoff):
+    if not q or not q.get("last_close"):
+        return None
+    try:
+        live_trade_date(q)
+        stamp = quote_stamp(q["stamp"]).strftime("%H:%M")
+        if cutoff <= stamp and (cutoff == stamp or cutoff == "15:00"):
+            return q["pct"]
+        ticks = live_ticks_at(api, code, q, cutoff)
+        _, _, px = flow_at(ticks, cutoff)
+        return (px / q["last_close"] - 1) * 100 if px else None
+    except RemoteDataError:
+        return None
+
 
 def amount_at(ticks, cutoff):
     """截止cutoff的累计成交额(元)"""
@@ -352,7 +700,7 @@ def flow_at(ticks, cutoff):
     sup = lg = 0.0
     last_price = None
     for t in ticks:
-        if t["time"] > cutoff:
+        if t["time"] > cutoff or t["vol"] <= 0 or t["time"] < "09:25":
             continue
         last_price = t["price"]
         b = t["buyorsell"]
@@ -495,6 +843,42 @@ def pearson(xs, ys):
 
 # ───────────────────────── 主流程 ─────────────────────────
 
+def direction_class(change, threshold):
+    return 0 if change < -threshold else (2 if change > threshold else 1)
+
+
+def adaptive_threshold(changes):
+    ordered = sorted(abs(p) for p in changes)
+    return round(ordered[len(ordered) // 2] / 2, 2)
+
+
+def holdout_validation(X, y, rows, threshold):
+    split = max(15, len(y) * 2 // 3)
+    count = len(y) - split
+    if count == 0:
+        return None
+    changes = [r[5] for r in rows[:split]]
+    thr = adaptive_threshold(changes) if threshold is None else threshold
+    binary = logistic_fit(X[:split], y[:split])
+    model3 = softmax_fit(X[:split], [direction_class(p, thr) for p in changes])
+    ridge = ridge_fit(X[:split], changes)
+    hits = baseline_hits = hits3 = baseline3_hits = 0
+    squared_error = 0.0
+    for x, actual, row in zip(X[split:], y[split:], rows[split:]):
+        p = logistic_prob(binary, x)
+        hits += (p >= 0.5) == bool(actual)
+        baseline_hits += (x[3] > 0) == bool(actual)
+        squared_error += (p - actual) ** 2
+        p3 = probs3_ensemble(model3, ridge, x, thr)
+        label = direction_class(row[5], thr)
+        hits3 += p3.index(max(p3)) == label
+        baseline3_hits += direction_class(x[3], thr) == label
+    return {"n": count, "from": rows[split][0], "to": rows[-1][0],
+            "accuracy": round(hits / count, 3), "baseline": round(baseline_hits / count, 3),
+            "brier": round(squared_error / count, 3), "accuracy3": round(hits3 / count, 3),
+            "baseline3": round(baseline3_hits / count, 3), "threshold3": thr}
+
+
 def run_prediction(code, date=None, cutoff="10:30", train=60, thr=None,
                    progress=lambda msg: None):
     """完整预测流程, 返回结构化dict(供CLI与网页共用). 失败抛ValueError."""
@@ -504,106 +888,105 @@ def run_prediction(code, date=None, cutoff="10:30", train=60, thr=None,
     closes_raw = dict(tencent_kline(code, n=kdepth, fq=""))  # 不复权, 与分笔同口径
     closes = dict(kline)
     dates = [d for d, _ in kline]
-    api = tdx_connect()
-    tcode, peers = tdx_industry_peers(api, code)
-    if not peers:
-        api.disconnect()
-        raise ValueError("未找到行业归属")
-    proxies, peer_quotes = pick_board_proxies(code, peers, return_quotes=True)
-    pq = tencent_realtime(proxies + [code])
-    pnames = [pq[c]["name"] for c in proxies if c in pq]
-    progress(f"      行业 {tcode}, 板块代理股: {'/'.join(pnames)}")
+    target_date = date or market_now().date().isoformat()
+    if date and date not in dates:
+        raise ValueError(f"{date} 不是交易日或超出K线范围")
+    if not date:
+        require_history(dates, target_date)
+        require_history(closes_raw, target_date)
+    history = [d for d in dates[1:] if d < target_date]
+    train_dates = history[-train:]
+    if len(train_dates) < 15:
+        raise ValueError("目标日期之前的训练日不足")
+    anchor = dates[dates.index(train_dates[0]) - 1]
+    with closing(tdx_connect()) as api:
+        tcode, peers, membership = industry_for_window(api, code, anchor, live=not date)
+        if not peers:
+            raise ValueError("未找到行业归属")
+        proxies = historical_proxies(peers, anchor)
+        pq = realtime_quotes(proxies + [code]) if not date else {}
+        pnames = [pq.get(c, {}).get("name", c) for c in proxies]
+        if not date:
+            live_trade_date(pq.get(code))
+        progress(f"      行业 {tcode}, 板块代理股: {'/'.join(pnames)}")
 
-    # 训练窗口: 目标日之前的 train 个交易日
-    if date:
-        if date not in dates:
-            api.disconnect()
-            raise ValueError(f"{date} 不是交易日或超出K线范围")
-        di = dates.index(date)
-    else:
-        di = len(dates)  # 今天(不在历史K线里)
-    train_dates = dates[max(1, di - train):di]
+        proxy_kline = {p: dict(tencent_kline(p, n=kdepth, fq="")) for p in proxies}  # 不复权
+        proxy_dates = {p: sorted(proxy_kline[p]) for p in proxies}
 
-    proxy_kline = {p: dict(tencent_kline(p, n=kdepth, fq="")) for p in proxies}  # 不复权
-    proxy_dates = {p: sorted(proxy_kline[p]) for p in proxies}
+        def prev_close(series_dates, series, d):
+            i = series_dates.index(d) if d in series_dates else -1
+            return series.get(series_dates[i - 1]) if i > 0 else None
 
-    def prev_close(series_dates, series, d):
-        i = series_dates.index(d) if d in series_dates else -1
-        return series[series_dates[i - 1]] if i > 0 else None
+        progress(f"[2/5] 重构训练集 {len(train_dates)} 天 x (1股+{len(proxies)}代理) 分笔...")
+        X, Y, rows = [], [], []
+        for d in train_dates:
+            di_int = int(d.replace("-", ""))
+            ticks = day_ticks(api, code, di_int)
+            if not ticks:
+                continue
+            s_c, m_c, px = flow_at(ticks, cutoff)
+            pc = prev_close(dates, closes, d)              # 前复权: 算目标涨跌幅
+            pc_raw = prev_close(dates, closes_raw, d)      # 不复权: 与分笔价对比
+            if not (pc and pc_raw and px):
+                continue
+            self_c = (px / pc_raw - 1) * 100
+            bps = []
+            for p in proxies:
+                pt = day_ticks(api, p, di_int)
+                ppc = prev_close(proxy_dates[p], proxy_kline[p], d)
+                if pt and ppc:
+                    _, _, ppx = flow_at(pt, cutoff)
+                    if ppx:
+                        bps.append((ppx / ppc - 1) * 100)
+            if not bps:
+                continue
+            board_c = sum(bps) / len(bps)
+            day_pct = (closes[d] / pc - 1) * 100
+            X.append([board_c, m_c, s_c, self_c])
+            Y.append(1 if day_pct > 0 else 0)
+            rows.append((d, board_c, m_c, s_c, self_c, day_pct))
 
-    progress(f"[2/5] 重构训练集 {len(train_dates)} 天 x (1股+{len(proxies)}代理) 分笔...")
-    X, Y, rows = [], [], []
-    for d in train_dates:
-        di_int = int(d.replace("-", ""))
-        ticks = day_ticks(api, code, di_int)
-        if not ticks:
-            continue
-        s_c, m_c, px = flow_at(ticks, cutoff)
-        pc = prev_close(dates, closes, d)              # 前复权: 算目标涨跌幅
-        pc_raw = prev_close(dates, closes_raw, d)      # 不复权: 与分笔价对比
-        if not (pc and pc_raw and px):
-            continue
-        self_c = (px / pc_raw - 1) * 100
-        bps = []
-        for p in proxies:
-            pt = day_ticks(api, p, di_int)
-            ppc = prev_close(proxy_dates[p], proxy_kline[p], d)
-            if pt and ppc:
-                _, _, ppx = flow_at(pt, cutoff)
-                if ppx:
-                    bps.append((ppx / ppc - 1) * 100)
-        if not bps:
-            continue
-        board_c = sum(bps) / len(bps)
-        day_pct = (closes[d] / pc - 1) * 100
-        X.append([board_c, m_c, s_c, self_c])
-        Y.append(1 if day_pct > 0 else 0)
-        rows.append((d, board_c, m_c, s_c, self_c, day_pct))
+        if len(X) < 15:
+            raise ValueError(f"有效训练样本不足({len(X)})")
 
-    if len(X) < 15:
-        api.disconnect()
-        raise ValueError(f"有效训练样本不足({len(X)})")
+        pcts = [r[5] for r in rows]
+        fnames = ["board", "main", "super", "self"]
+        corrs = {nm: round(pearson([r[1 + j] for r in rows], pcts), 2)
+                 for j, nm in enumerate(fnames)}
+        progress(f"[3/5] 特征相关性: {corrs}")
 
-    pcts = [r[5] for r in rows]
-    fnames = ["board", "main", "super", "self"]
-    corrs = {nm: round(pearson([r[1 + j] for r in rows], pcts), 2)
-             for j, nm in enumerate(fnames)}
-    progress(f"[3/5] 特征相关性: {corrs}")
+        progress("[4/5] 训练模型...")
+        model = logistic_fit(X, Y)
+        hit = sum(1 for xv, yv in zip(X, Y) if (logistic_prob(model, xv) >= 0.5) == (yv == 1))
+        coefs = {nm: round(w, 2) for nm, w in zip(fnames, model["w"])}
 
-    progress("[4/5] 训练模型...")
-    model = logistic_fit(X, Y)
-    hit = sum(1 for xv, yv in zip(X, Y) if (logistic_prob(model, xv) >= 0.5) == (yv == 1))
-    coefs = {nm: round(w, 2) for nm, w in zip(fnames, model["w"])}
+        # 三分类: 0=显著下跌 1=震荡 2=显著上涨, 阈值按个股波动自适应
+        fixed_threshold = thr
+        if thr is None:
+            thr = adaptive_threshold(pcts)
+        labels = [direction_class(p, thr) for p in pcts]
+        model3 = softmax_fit(X, labels)
+        modelr = ridge_fit(X, [r[5] for r in rows])
 
-    # 三分类: 0=显著下跌 1=震荡 2=显著上涨, 阈值按个股波动自适应
-    abs_pcts = sorted(abs(r[5]) for r in rows)
-    if thr is None:
-        thr = round(abs_pcts[len(abs_pcts) // 2] / 2, 2)
-    labels = [0 if r[5] < -thr else (2 if r[5] > thr else 1) for r in rows]
-    model3 = softmax_fit(X, labels)
-    modelr = ridge_fit(X, [r[5] for r in rows])
-
-    # 目标日特征
-    progress(f"[5/5] 目标日特征 (截止 {cutoff})...")
-    if date:
-        di_int = int(date.replace("-", ""))
-        ticks = day_ticks(api, code, di_int)
-        pc = prev_close(dates, closes, date)
-        pc_raw = prev_close(dates, closes_raw, date)
-        bps = []
-        for p in proxies:
-            pt = day_ticks(api, p, di_int)
-            ppc = prev_close(proxy_dates[p], proxy_kline[p], date)
-            if pt and ppc:
-                _, _, ppx = flow_at(pt, cutoff)
-                if ppx:
-                    bps.append((ppx / ppc - 1) * 100)
-    else:  # 今天实时
-        ticks = today_ticks(api, code)
-        pc = pc_raw = pq[code]["last_close"]
-        rq = tencent_realtime(proxies)
-        bps = [rq[p]["pct"] for p in proxies if p in rq]
-    api.disconnect()
+        # 目标日特征
+        progress(f"[5/5] 目标日特征 (截止 {cutoff})...")
+        if date:
+            di_int = int(date.replace("-", ""))
+            ticks = day_ticks(api, code, di_int)
+            pc = prev_close(dates, closes, date)
+            pc_raw = prev_close(dates, closes_raw, date)
+            bps = []
+            for p in proxies:
+                pt = day_ticks(api, p, di_int)
+                ppc = prev_close(proxy_dates[p], proxy_kline[p], date)
+                if pt and ppc:
+                    _, _, ppx = flow_at(pt, cutoff)
+                    if ppx:
+                        bps.append((ppx / ppc - 1) * 100)
+        else:  # 今天实时
+            ticks = live_ticks_at(api, code, pq[code], cutoff)
+            pc = pc_raw = pq[code]["last_close"]
+            bps = [pct for p in proxies if (pct := proxy_pct_at(api, p, pq.get(p), cutoff)) is not None]
     s_c, m_c, px = flow_at(ticks, cutoff)
     if not ticks:
         raise ValueError("未取到当日分笔(非交易日/未开盘/通达信服务器无实时数据?)")
@@ -625,26 +1008,32 @@ def run_prediction(code, date=None, cutoff="10:30", train=60, thr=None,
         tick_vol = sum(t["vol"] for t in ticks)
         if date:
             kv = tencent_kline_vol(code, kdepth).get(date)
+        elif market_now().hour >= 15:
+            kv = tencent_kline_vol(code, kdepth).get(target_date)
         else:
-            kv = None  # 实时盘中用成交额校验
+            kv = None
         if kv:
             quality["vol_ratio"] = round(tick_vol / kv, 3)
             quality["vol_ok"] = 0.95 <= quality["vol_ratio"] <= 1.05
     except Exception:
         pass
     # 校验2: 东财官方资金流(对照通道, 口径不同仅看方向/量级)
-    em = em_flow_check(code, date)
+    em = em_flow_check(code, date, cutoff)
     quality["em_check"] = em if em else "东财不可达(备用对照源, 不影响主通道)"
-    if em:
+    if em and (cutoff == "15:00" or not date and em["scope"].endswith(cutoff)):
         quality["em_direction_agree"] = (em["main"] > 0) == (m_c > 0)
-    # 校验3: 板块第二通道 — 全体同业平均(实时) vs Top3代理
-    quality["board_channel"] = f"同业成交额Top3代理(n={len(bps)}, 与训练口径一致)"
-    if not date and peer_quotes:
-        peer_pcts = [v["pct"] for v in peer_quotes.values() if v.get("pct") is not None]
-        if len(peer_pcts) >= 10:
-            avg2 = sum(peer_pcts) / len(peer_pcts)
-            quality["board_peers_avg"] = round(avg2, 2)
-            quality["board_agree"] = abs(avg2 - board_c) <= 1.5
+    quality["board_channel"] = f"训练窗前同业抽样估算成交额Top3代理(n={len(bps)})"
+    if not date:
+        try:
+            peer_quotes = realtime_quotes(peers[:120])
+            pcts_now = [v["pct"] for v in peer_quotes.values() if v["qdate"] == target_date
+                        and (v["stamp"][8:12] == cutoff.replace(":", "")
+                             or cutoff == "15:00" and v["stamp"][8:12] >= "1500")]
+            if len(pcts_now) >= 10:
+                avg = sum(pcts_now) / len(pcts_now)
+                quality.update(board_peers_avg=round(avg, 2), board_agree=abs(avg - board_c) <= 1.5)
+        except requests.RequestException:
+            pass
     x = [board_c, m_c, s_c, self_c]
     prob = logistic_prob(model, x)
     p3 = probs3_ensemble(model3, modelr, x, thr)  # softmax+正态近似集成, 抗极端日
@@ -682,11 +1071,31 @@ def run_prediction(code, date=None, cutoff="10:30", train=60, thr=None,
     if warning and advice.startswith("买"):
         advice = "观望(资金背离警示)"
 
+    # 按时间留出末段，用同一验证窗口比较模型与“截止时涨跌方向保持至收盘”。
+    validation = holdout_validation(X, Y, rows, fixed_threshold)
+    guard = None
+    if not membership["point_in_time"]:
+        guard = "缺少训练窗前行业快照"
+    elif not validation or validation["n"] < 10:
+        guard = "时间留出样本不足"
+    elif validation["accuracy"] <= validation["baseline"]:
+        guard = "收涨模型未超过方向基线"
+    elif validation["accuracy3"] <= validation["baseline3"]:
+        guard = "三分类未超过截时基线"
+    if len(bps) < len(proxies):
+        guard = "板块代理行情不全"
+    if cutoff == "15:00" and quality.get("vol_ok") is False:
+        guard = "分笔成交量校验异常"
+    quality.update(industry_membership=membership, model_guard=guard)
+    if guard:
+        advice = f"观望({guard})"
+    if cutoff >= "15:00":
+        advice = "已收盘 · 全天复盘"
     result = {
         "code": code, "name": pq.get(code, {}).get("name", code),
         "industry": tcode, "proxies": pnames,
         "mode": "backtest" if date else "live",
-        "date": date or "今天(实时)", "cutoff": cutoff,
+        "date": target_date, "cutoff": cutoff,
         "features": {"board": round(board_c, 2), "main": round(m_c, 2),
                      "super": round(s_c, 2), "self": round(self_c, 2)},
         "prob_up": round(prob, 3),
@@ -696,7 +1105,7 @@ def run_prediction(code, date=None, cutoff="10:30", train=60, thr=None,
         "pred_pct": round(pred_pct, 2),
         "band": [round(pred_pct - modelr["resid_std"], 2),
                  round(pred_pct + modelr["resid_std"], 2)],
-        "model": {"n_train": len(X), "acc_insample": round(hit / len(X), 2),
+        "model": {"validation": validation, "n_train": len(X), "acc_insample": round(hit / len(X), 2),
                   "up_base": round(sum(Y) / len(Y), 2), "r2": round(modelr["r2"], 2),
                   "resid_std": round(modelr["resid_std"], 2),
                   "corrs": corrs, "coefs": coefs},
@@ -706,7 +1115,7 @@ def run_prediction(code, date=None, cutoff="10:30", train=60, thr=None,
     }
     if date:
         actual = (closes[date] / pc - 1) * 100
-        cls_actual = 0 if actual < -thr else (2 if actual > thr else 1)
+        cls_actual = direction_class(actual, thr)
         result["actual"] = {"pct": round(actual, 2),
                             "cls": ["显著跌", "震荡", "显著涨"][cls_actual],
                             "hit3": cls_pred == cls_actual}

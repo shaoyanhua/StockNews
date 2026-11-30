@@ -8,11 +8,10 @@
 from __future__ import annotations
 
 import math
-from datetime import datetime
 from statistics import median
 
-from predict_updown import (day_ticks, flow_at, prefix, tdx_connect,
-                            tencent_kline, tencent_realtime, today_ticks)
+from predict_updown import (day_ticks, flow_at, live_trade_date, live_ticks_at, require_history, tdx_connect,
+                            tencent_kline, realtime_quotes)
 
 
 FEATURE_NAMES = (
@@ -332,6 +331,8 @@ def continuation_run(code, date=None, cutoff="10:00", train=240,
                      board_pct=None, indices=None, resonance_score=None,
                      branch_up_count=None):
     """运行单股延续分析，返回可直接JSON序列化的结果。"""
+    if cutoff >= "15:00":
+        raise ValueError("当日已收盘，请选择收盘前的时点回看延续分析")
     raw = tencent_kline(code, n=max(320, train + 50), fq="")
     dates = [d for d, _ in raw]
     closes = dict(raw)
@@ -348,12 +349,13 @@ def continuation_run(code, date=None, cutoff="10:00", train=240,
             train_dates = dates[max(1, target_i - train):target_i]
             display_date = date
         else:
-            q = tencent_realtime([code]).get(code)
+            q = realtime_quotes([code]).get(code)
             if not q or not q.get("last_close"):
                 raise ValueError("实时行情或昨收获取失败")
-            target_ticks = today_ticks(api, code)
+            display_date = live_trade_date(q)
+            require_history(dates, display_date)
+            target_ticks = live_ticks_at(api, code, q, cutoff)
             prev_close = q["last_close"]
-            display_date = datetime.now().strftime("%Y-%m-%d")
             # 腾讯日K盘中可能已包含当天未完成K线，训练集必须严格排除今天。
             train_dates = [d for d in dates if d < display_date][-train:]
         if not target_ticks:
@@ -384,12 +386,14 @@ def continuation_run(code, date=None, cutoff="10:00", train=240,
             r["features"]["volume_ratio"] = r["features"]["amount"] / base if base else 1
             r["outcome"] = future_outcome(r["ticks"], cutoff, r["features"]["price"])
         rows = [r for r in prelim if r["outcome"]]
+        if len(rows) < 15:
+            raise ValueError(f"有截止后成交的历史样本不足({len(rows)})")
         validation = _walk_forward_validation(rows)
         target_base = median(amounts[-20:])
         target = snapshot_features(target_ticks, cutoff, prev_close)
         target["volume_ratio"] = target["amount"] / target_base if target_base else 1
         analogs = _nearest(rows, target)
-        live_quote = q if not date else None
+        live_quote = q if not date and q["stamp"][8:12] == cutoff.replace(":", "") else None
         depth_imbalance = live_quote.get("depth_imbalance") if live_quote else None
         target["turnover"] = live_quote.get("turnover") if live_quote else None
         target["depth_imbalance"] = depth_imbalance
@@ -418,7 +422,7 @@ def continuation_run(code, date=None, cutoff="10:00", train=240,
         ]
         return {
             "code": code,
-            "name": (live_quote or tencent_realtime([code]).get(code, {})).get("name", code),
+            "name": (q if not date else {}).get("name", code),
             "date": display_date, "cutoff": cutoff,
             "score": score, "state": state, "advice": advice,
             "market_indices": indices or {}, "branch_up_count": branch_up_count,

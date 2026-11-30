@@ -1,0 +1,1048 @@
+{
+  "reviewed_at": "2026-11-26T20:14:34+08:00",
+  "method": "页面预置六股，10:30时点；每窗用前40个有效交易日拟合，验证随后20日。基线沿用截止时的涨跌方向或三分类。仅合并选股时已知行业快照的非重叠验证窗；多股的同日观测可能相关。",
+  "industry_reference": {
+    "file": "references/tdx-industry/2026-07-18.cfg",
+    "original": "4ea5ece:cache_predict/tdxhy.cfg",
+    "git_blob": "6c3050c929f49a2561641b390aa6a9610da240ca",
+    "note": "日期为可核实的归档日，两次归档间的行业变化无法逐日还原。"
+  },
+  "summary_verified": {
+    "n_stock_days": 240,
+    "hits": {
+      "accuracy": 173,
+      "baseline": 182,
+      "accuracy3": 157,
+      "baseline3": 157
+    },
+    "rates": {
+      "accuracy": 0.72083,
+      "baseline": 0.75833,
+      "accuracy3": 0.65417,
+      "baseline3": 0.65417
+    }
+  },
+  "by_stock_verified": {
+    "中际旭创": {
+      "n_stock_days": 40,
+      "hits": {
+        "accuracy": 24,
+        "baseline": 28,
+        "accuracy3": 22,
+        "baseline3": 25
+      },
+      "rates": {
+        "accuracy": 0.6,
+        "baseline": 0.7,
+        "accuracy3": 0.55,
+        "baseline3": 0.625
+      }
+    },
+    "东山精密": {
+      "n_stock_days": 40,
+      "hits": {
+        "accuracy": 29,
+        "baseline": 28,
+        "accuracy3": 31,
+        "baseline3": 30
+      },
+      "rates": {
+        "accuracy": 0.725,
+        "baseline": 0.7,
+        "accuracy3": 0.775,
+        "baseline3": 0.75
+      }
+    },
+    "寒武纪": {
+      "n_stock_days": 40,
+      "hits": {
+        "accuracy": 32,
+        "baseline": 33,
+        "accuracy3": 28,
+        "baseline3": 26
+      },
+      "rates": {
+        "accuracy": 0.8,
+        "baseline": 0.825,
+        "accuracy3": 0.7,
+        "baseline3": 0.65
+      }
+    },
+    "生益科技": {
+      "n_stock_days": 40,
+      "hits": {
+        "accuracy": 27,
+        "baseline": 31,
+        "accuracy3": 24,
+        "baseline3": 23
+      },
+      "rates": {
+        "accuracy": 0.675,
+        "baseline": 0.775,
+        "accuracy3": 0.6,
+        "baseline3": 0.575
+      }
+    },
+    "沪电股份": {
+      "n_stock_days": 40,
+      "hits": {
+        "accuracy": 28,
+        "baseline": 29,
+        "accuracy3": 25,
+        "baseline3": 27
+      },
+      "rates": {
+        "accuracy": 0.7,
+        "baseline": 0.725,
+        "accuracy3": 0.625,
+        "baseline3": 0.675
+      }
+    },
+    "兆易创新": {
+      "n_stock_days": 40,
+      "hits": {
+        "accuracy": 33,
+        "baseline": 33,
+        "accuracy3": 27,
+        "baseline3": 26
+      },
+      "rates": {
+        "accuracy": 0.825,
+        "baseline": 0.825,
+        "accuracy3": 0.675,
+        "baseline3": 0.65
+      }
+    }
+  },
+  "exploratory_stock_days_excluded": 120,
+  "validation_windows": [
+    {
+      "asof": "2026-09-10",
+      "code": "300308",
+      "name": "中际旭创",
+      "validation": {
+        "n": 20,
+        "from": "2026-08-13",
+        "to": "2026-09-09",
+        "accuracy": 0.8,
+        "baseline": 0.8,
+        "brier": 0.163,
+        "accuracy3": 0.4,
+        "baseline3": 0.7,
+        "threshold3": 1.92
+      },
+      "membership": {
+        "snapshot": "2026-07-18",
+        "anchor": "2026-06-16",
+        "point_in_time": false
+      },
+      "n_train": 60,
+      "proxy_codes": [
+        "000063",
+        "601869",
+        "688205"
+      ],
+      "volume_ratio": 1.001,
+      "target_actual": {
+        "pct": -2.07,
+        "cls": "显著跌",
+        "hit3": true
+      },
+      "target_advice": "观望(缺少训练窗前行业快照)"
+    },
+    {
+      "asof": "2026-09-10",
+      "code": "002384",
+      "name": "东山精密",
+      "validation": {
+        "n": 20,
+        "from": "2026-08-13",
+        "to": "2026-09-09",
+        "accuracy": 0.75,
+        "baseline": 0.8,
+        "brier": 0.165,
+        "accuracy3": 0.4,
+        "baseline3": 0.9,
+        "threshold3": 2.76
+      },
+      "membership": {
+        "snapshot": "2026-07-18",
+        "anchor": "2026-06-16",
+        "point_in_time": false
+      },
+      "n_train": 60,
+      "proxy_codes": [
+        "300319",
+        "002600",
+        "603738"
+      ],
+      "volume_ratio": 1.001,
+      "target_actual": {
+        "pct": -1.18,
+        "cls": "震荡",
+        "hit3": true
+      },
+      "target_advice": "观望(缺少训练窗前行业快照)"
+    },
+    {
+      "asof": "2026-09-10",
+      "code": "688256",
+      "name": "寒武纪",
+      "validation": {
+        "n": 20,
+        "from": "2026-08-13",
+        "to": "2026-09-09",
+        "accuracy": 0.85,
+        "baseline": 0.8,
+        "brier": 0.158,
+        "accuracy3": 0.45,
+        "baseline3": 0.65,
+        "threshold3": 1.67
+      },
+      "membership": {
+        "snapshot": "2026-07-18",
+        "anchor": "2026-06-16",
+        "point_in_time": false
+      },
+      "n_train": 60,
+      "proxy_codes": [
+        "300666",
+        "688981",
+        "603501"
+      ],
+      "volume_ratio": 1.001,
+      "target_actual": {
+        "pct": -1.05,
+        "cls": "震荡",
+        "hit3": false
+      },
+      "target_advice": "观望(缺少训练窗前行业快照)"
+    },
+    {
+      "asof": "2026-09-10",
+      "code": "600183",
+      "name": "生益科技",
+      "validation": {
+        "n": 20,
+        "from": "2026-08-13",
+        "to": "2026-09-09",
+        "accuracy": 0.8,
+        "baseline": 0.8,
+        "brier": 0.142,
+        "accuracy3": 0.65,
+        "baseline3": 0.9,
+        "threshold3": 2.78
+      },
+      "membership": {
+        "snapshot": "2026-07-18",
+        "anchor": "2026-06-16",
+        "point_in_time": false
+      },
+      "n_train": 60,
+      "proxy_codes": [
+        "002938",
+        "603738",
+        "688195"
+      ],
+      "volume_ratio": 1.001,
+      "target_actual": {
+        "pct": -0.81,
+        "cls": "震荡",
+        "hit3": true
+      },
+      "target_advice": "观望(缺少训练窗前行业快照)"
+    },
+    {
+      "asof": "2026-09-10",
+      "code": "002463",
+      "name": "沪电股份",
+      "validation": {
+        "n": 20,
+        "from": "2026-08-13",
+        "to": "2026-09-09",
+        "accuracy": 0.85,
+        "baseline": 0.9,
+        "brier": 0.12,
+        "accuracy3": 0.65,
+        "baseline3": 0.6,
+        "threshold3": 2.33
+      },
+      "membership": {
+        "snapshot": "2026-07-18",
+        "anchor": "2026-06-16",
+        "point_in_time": false
+      },
+      "n_train": 60,
+      "proxy_codes": [
+        "300319",
+        "002600",
+        "603738"
+      ],
+      "volume_ratio": 1.001,
+      "target_actual": {
+        "pct": 0.29,
+        "cls": "震荡",
+        "hit3": false
+      },
+      "target_advice": "观望(缺少训练窗前行业快照)"
+    },
+    {
+      "asof": "2026-09-10",
+      "code": "603986",
+      "name": "兆易创新",
+      "validation": {
+        "n": 20,
+        "from": "2026-08-13",
+        "to": "2026-09-09",
+        "accuracy": 0.8,
+        "baseline": 0.9,
+        "brier": 0.137,
+        "accuracy3": 0.75,
+        "baseline3": 0.8,
+        "threshold3": 3.33
+      },
+      "membership": {
+        "snapshot": "2026-07-18",
+        "anchor": "2026-06-16",
+        "point_in_time": false
+      },
+      "n_train": 60,
+      "proxy_codes": [
+        "300666",
+        "688981",
+        "688200"
+      ],
+      "volume_ratio": 1.002,
+      "target_actual": {
+        "pct": -0.32,
+        "cls": "震荡",
+        "hit3": false
+      },
+      "target_advice": "观望(缺少训练窗前行业快照)"
+    },
+    {
+      "asof": "2026-10-21",
+      "code": "300308",
+      "name": "中际旭创",
+      "validation": {
+        "n": 20,
+        "from": "2026-09-15",
+        "to": "2026-10-20",
+        "accuracy": 0.5,
+        "baseline": 0.65,
+        "brier": 0.222,
+        "accuracy3": 0.5,
+        "baseline3": 0.6,
+        "threshold3": 1.45
+      },
+      "membership": {
+        "snapshot": "2026-07-18",
+        "anchor": "2026-07-20",
+        "point_in_time": true
+      },
+      "n_train": 60,
+      "proxy_codes": [
+        "000063",
+        "601869",
+        "300762"
+      ],
+      "volume_ratio": 1.001,
+      "target_actual": {
+        "pct": -0.17,
+        "cls": "震荡",
+        "hit3": false
+      },
+      "target_advice": "观望(收涨模型未超过方向基线)"
+    },
+    {
+      "asof": "2026-10-21",
+      "code": "002384",
+      "name": "东山精密",
+      "validation": {
+        "n": 20,
+        "from": "2026-09-15",
+        "to": "2026-10-20",
+        "accuracy": 0.7,
+        "baseline": 0.65,
+        "brier": 0.159,
+        "accuracy3": 0.85,
+        "baseline3": 0.75,
+        "threshold3": 2.02
+      },
+      "membership": {
+        "snapshot": "2026-07-18",
+        "anchor": "2026-07-20",
+        "point_in_time": true
+      },
+      "n_train": 60,
+      "proxy_codes": [
+        "002600",
+        "600353",
+        "300319"
+      ],
+      "volume_ratio": 1.001,
+      "target_actual": {
+        "pct": 0.84,
+        "cls": "震荡",
+        "hit3": false
+      },
+      "target_advice": "观望(置信不足)"
+    },
+    {
+      "asof": "2026-10-21",
+      "code": "688256",
+      "name": "寒武纪",
+      "validation": {
+        "n": 20,
+        "from": "2026-09-15",
+        "to": "2026-10-20",
+        "accuracy": 0.8,
+        "baseline": 0.75,
+        "brier": 0.186,
+        "accuracy3": 0.65,
+        "baseline3": 0.6,
+        "threshold3": 1.37
+      },
+      "membership": {
+        "snapshot": "2026-07-18",
+        "anchor": "2026-07-20",
+        "point_in_time": true
+      },
+      "n_train": 60,
+      "proxy_codes": [
+        "688981",
+        "300666",
+        "603501"
+      ],
+      "volume_ratio": 1.0,
+      "target_actual": {
+        "pct": -0.5,
+        "cls": "震荡",
+        "hit3": true
+      },
+      "target_advice": "观望(置信不足)"
+    },
+    {
+      "asof": "2026-10-21",
+      "code": "600183",
+      "name": "生益科技",
+      "validation": {
+        "n": 20,
+        "from": "2026-09-15",
+        "to": "2026-10-20",
+        "accuracy": 0.65,
+        "baseline": 0.75,
+        "brier": 0.171,
+        "accuracy3": 0.6,
+        "baseline3": 0.55,
+        "threshold3": 1.99
+      },
+      "membership": {
+        "snapshot": "2026-07-18",
+        "anchor": "2026-07-20",
+        "point_in_time": true
+      },
+      "n_train": 60,
+      "proxy_codes": [
+        "002938",
+        "600353",
+        "603738"
+      ],
+      "volume_ratio": 1.001,
+      "target_actual": {
+        "pct": 1.5,
+        "cls": "震荡",
+        "hit3": false
+      },
+      "target_advice": "观望(收涨模型未超过方向基线)"
+    },
+    {
+      "asof": "2026-10-21",
+      "code": "002463",
+      "name": "沪电股份",
+      "validation": {
+        "n": 20,
+        "from": "2026-09-15",
+        "to": "2026-10-20",
+        "accuracy": 0.65,
+        "baseline": 0.65,
+        "brier": 0.191,
+        "accuracy3": 0.55,
+        "baseline3": 0.6,
+        "threshold3": 1.26
+      },
+      "membership": {
+        "snapshot": "2026-07-18",
+        "anchor": "2026-07-20",
+        "point_in_time": true
+      },
+      "n_train": 60,
+      "proxy_codes": [
+        "002600",
+        "600353",
+        "300319"
+      ],
+      "volume_ratio": 1.0,
+      "target_actual": {
+        "pct": 3.57,
+        "cls": "显著涨",
+        "hit3": true
+      },
+      "target_advice": "观望(收涨模型未超过方向基线)"
+    },
+    {
+      "asof": "2026-10-21",
+      "code": "603986",
+      "name": "兆易创新",
+      "validation": {
+        "n": 20,
+        "from": "2026-09-15",
+        "to": "2026-10-20",
+        "accuracy": 0.9,
+        "baseline": 0.9,
+        "brier": 0.111,
+        "accuracy3": 0.7,
+        "baseline3": 0.75,
+        "threshold3": 1.6
+      },
+      "membership": {
+        "snapshot": "2026-07-18",
+        "anchor": "2026-07-20",
+        "point_in_time": true
+      },
+      "n_train": 60,
+      "proxy_codes": [
+        "688981",
+        "300666",
+        "603501"
+      ],
+      "volume_ratio": 1.002,
+      "target_actual": {
+        "pct": 1.98,
+        "cls": "显著涨",
+        "hit3": true
+      },
+      "target_advice": "观望(收涨模型未超过方向基线)"
+    },
+    {
+      "asof": "2026-11-26",
+      "code": "300308",
+      "name": "中际旭创",
+      "validation": {
+        "n": 20,
+        "from": "2026-10-29",
+        "to": "2026-11-25",
+        "accuracy": 0.7,
+        "baseline": 0.75,
+        "brier": 0.159,
+        "accuracy3": 0.6,
+        "baseline3": 0.65,
+        "threshold3": 0.97
+      },
+      "membership": {
+        "snapshot": "2026-07-18",
+        "anchor": "2026-08-25",
+        "point_in_time": true
+      },
+      "n_train": 60,
+      "proxy_codes": [
+        "601869",
+        "000063",
+        "688205"
+      ],
+      "volume_ratio": 1.001,
+      "target_actual": {
+        "pct": 5.18,
+        "cls": "显著涨",
+        "hit3": true
+      },
+      "target_advice": "观望(收涨模型未超过方向基线)"
+    },
+    {
+      "asof": "2026-11-26",
+      "code": "002384",
+      "name": "东山精密",
+      "validation": {
+        "n": 20,
+        "from": "2026-10-29",
+        "to": "2026-11-25",
+        "accuracy": 0.75,
+        "baseline": 0.75,
+        "brier": 0.149,
+        "accuracy3": 0.7,
+        "baseline3": 0.75,
+        "threshold3": 1.29
+      },
+      "membership": {
+        "snapshot": "2026-07-18",
+        "anchor": "2026-08-25",
+        "point_in_time": true
+      },
+      "n_train": 60,
+      "proxy_codes": [
+        "600353",
+        "300319",
+        "688195"
+      ],
+      "volume_ratio": 1.001,
+      "target_actual": {
+        "pct": 3.9,
+        "cls": "显著涨",
+        "hit3": true
+      },
+      "target_advice": "观望(收涨模型未超过方向基线)"
+    },
+    {
+      "asof": "2026-11-26",
+      "code": "688256",
+      "name": "寒武纪",
+      "validation": {
+        "n": 20,
+        "from": "2026-10-29",
+        "to": "2026-11-25",
+        "accuracy": 0.8,
+        "baseline": 0.9,
+        "brier": 0.127,
+        "accuracy3": 0.75,
+        "baseline3": 0.7,
+        "threshold3": 0.95
+      },
+      "membership": {
+        "snapshot": "2026-07-18",
+        "anchor": "2026-08-25",
+        "point_in_time": true
+      },
+      "n_train": 60,
+      "proxy_codes": [
+        "688981",
+        "300666",
+        "603501"
+      ],
+      "volume_ratio": 1.0,
+      "target_actual": {
+        "pct": 3.85,
+        "cls": "显著涨",
+        "hit3": true
+      },
+      "target_advice": "观望(收涨模型未超过方向基线)"
+    },
+    {
+      "asof": "2026-11-26",
+      "code": "600183",
+      "name": "生益科技",
+      "validation": {
+        "n": 20,
+        "from": "2026-10-29",
+        "to": "2026-11-25",
+        "accuracy": 0.7,
+        "baseline": 0.8,
+        "brier": 0.211,
+        "accuracy3": 0.6,
+        "baseline3": 0.6,
+        "threshold3": 1.19
+      },
+      "membership": {
+        "snapshot": "2026-07-18",
+        "anchor": "2026-08-25",
+        "point_in_time": true
+      },
+      "n_train": 60,
+      "proxy_codes": [
+        "600353",
+        "688195",
+        "002938"
+      ],
+      "volume_ratio": 1.001,
+      "target_actual": {
+        "pct": 5.85,
+        "cls": "显著涨",
+        "hit3": true
+      },
+      "target_advice": "观望(收涨模型未超过方向基线)"
+    },
+    {
+      "asof": "2026-11-26",
+      "code": "002463",
+      "name": "沪电股份",
+      "validation": {
+        "n": 20,
+        "from": "2026-10-29",
+        "to": "2026-11-25",
+        "accuracy": 0.75,
+        "baseline": 0.8,
+        "brier": 0.161,
+        "accuracy3": 0.7,
+        "baseline3": 0.75,
+        "threshold3": 1.06
+      },
+      "membership": {
+        "snapshot": "2026-07-18",
+        "anchor": "2026-08-25",
+        "point_in_time": true
+      },
+      "n_train": 60,
+      "proxy_codes": [
+        "600353",
+        "300319",
+        "688195"
+      ],
+      "volume_ratio": 1.0,
+      "target_actual": {
+        "pct": 2.01,
+        "cls": "显著涨",
+        "hit3": true
+      },
+      "target_advice": "观望(收涨模型未超过方向基线)"
+    },
+    {
+      "asof": "2026-11-26",
+      "code": "603986",
+      "name": "兆易创新",
+      "validation": {
+        "n": 20,
+        "from": "2026-10-29",
+        "to": "2026-11-25",
+        "accuracy": 0.75,
+        "baseline": 0.75,
+        "brier": 0.177,
+        "accuracy3": 0.65,
+        "baseline3": 0.55,
+        "threshold3": 1.35
+      },
+      "membership": {
+        "snapshot": "2026-07-18",
+        "anchor": "2026-08-25",
+        "point_in_time": true
+      },
+      "n_train": 60,
+      "proxy_codes": [
+        "688981",
+        "300666",
+        "688200"
+      ],
+      "volume_ratio": 1.001,
+      "target_actual": {
+        "pct": -0.35,
+        "cls": "震荡",
+        "hit3": false
+      },
+      "target_advice": "观望(收涨模型未超过方向基线)"
+    }
+  ],
+  "quote_failover": [
+    {
+      "code": "300308",
+      "primary": "腾讯",
+      "primary_stamp": "20261126161445",
+      "primary_price": 430.18,
+      "backup": "新浪",
+      "backup_stamp": "20261126162945",
+      "backup_price": 430.18,
+      "same_close": true,
+      "same_day": true
+    },
+    {
+      "code": "002384",
+      "primary": "腾讯",
+      "primary_stamp": "20261126161445",
+      "primary_price": 72.52,
+      "backup": "新浪",
+      "backup_stamp": "20261126162945",
+      "backup_price": 72.52,
+      "same_close": true,
+      "same_day": true
+    },
+    {
+      "code": "688256",
+      "primary": "腾讯",
+      "primary_stamp": "20261126161444",
+      "primary_price": 942.85,
+      "backup": "新浪",
+      "backup_stamp": "20261126153459",
+      "backup_price": 942.85,
+      "same_close": true,
+      "same_day": true
+    },
+    {
+      "code": "600183",
+      "primary": "腾讯",
+      "primary_stamp": "20261126161500",
+      "primary_price": 61.85,
+      "backup": "新浪",
+      "backup_stamp": "20261126153459",
+      "backup_price": 61.85,
+      "same_close": true,
+      "same_day": true
+    },
+    {
+      "code": "002463",
+      "primary": "腾讯",
+      "primary_stamp": "20261126161457",
+      "primary_price": 81.09,
+      "backup": "新浪",
+      "backup_stamp": "20261126162900",
+      "backup_price": 81.09,
+      "same_close": true,
+      "same_day": true
+    },
+    {
+      "code": "603986",
+      "primary": "腾讯",
+      "primary_stamp": "20261126161500",
+      "primary_price": 197.58,
+      "backup": "新浪",
+      "backup_stamp": "20261126153459",
+      "backup_price": 197.58,
+      "same_close": true,
+      "same_day": true
+    }
+  ],
+  "after_close_radar": {
+    "before_async": [
+      {
+        "seconds": 36.27,
+        "http": 200,
+        "time": "20:09:43",
+        "latest": "2026-11-26 16:15:00",
+        "quotes": 46,
+        "total": 46,
+        "flows": 0,
+        "live": false,
+        "completed_day": "2026-11-26",
+        "source_counts": {
+          "腾讯": 46,
+          "新浪": 0
+        },
+        "error": null
+      },
+      {
+        "seconds": 1.223,
+        "http": 200,
+        "time": "20:09:47",
+        "latest": "2026-11-26 16:15:00",
+        "quotes": 46,
+        "total": 46,
+        "flows": 0,
+        "live": false,
+        "completed_day": "2026-11-26",
+        "source_counts": {
+          "腾讯": 46,
+          "新浪": 0
+        },
+        "error": null
+      },
+      {
+        "seconds": 0.452,
+        "http": 200,
+        "time": "20:09:50",
+        "latest": "2026-11-26 16:15:00",
+        "quotes": 46,
+        "total": 46,
+        "flows": 0,
+        "live": false,
+        "completed_day": "2026-11-26",
+        "source_counts": {
+          "腾讯": 46,
+          "新浪": 0
+        },
+        "error": null
+      },
+      {
+        "seconds": 0.088,
+        "http": 200,
+        "time": "20:09:53",
+        "latest": "2026-11-26 16:15:00",
+        "quotes": 46,
+        "total": 46,
+        "flows": 0,
+        "live": false,
+        "completed_day": "2026-11-26",
+        "source_counts": {
+          "腾讯": 46,
+          "新浪": 0
+        },
+        "error": null
+      },
+      {
+        "seconds": 0.278,
+        "http": 200,
+        "time": "20:09:57",
+        "latest": "2026-11-26 16:15:00",
+        "quotes": 46,
+        "total": 46,
+        "flows": 0,
+        "live": false,
+        "completed_day": "2026-11-26",
+        "source_counts": {
+          "腾讯": 46,
+          "新浪": 0
+        },
+        "error": null
+      },
+      {
+        "seconds": 0.121,
+        "http": 200,
+        "time": "20:10:00",
+        "latest": "2026-11-26 16:15:00",
+        "quotes": 46,
+        "total": 46,
+        "flows": 0,
+        "live": false,
+        "completed_day": "2026-11-26",
+        "source_counts": {
+          "腾讯": 46,
+          "新浪": 0
+        },
+        "error": null
+      }
+    ],
+    "after_async": [
+      {
+        "seconds": 0.666,
+        "http": 200,
+        "time": "20:13:03",
+        "quotes": 46,
+        "trends": 0,
+        "flows": 0,
+        "total": 46,
+        "latest": "2026-11-26 16:15:00",
+        "error": null
+      },
+      {
+        "seconds": 0.128,
+        "http": 200,
+        "time": "20:13:06",
+        "quotes": 46,
+        "trends": 0,
+        "flows": 0,
+        "total": 46,
+        "latest": "2026-11-26 16:15:00",
+        "error": null
+      },
+      {
+        "seconds": 0.109,
+        "http": 200,
+        "time": "20:13:10",
+        "quotes": 46,
+        "trends": 0,
+        "flows": 0,
+        "total": 46,
+        "latest": "2026-11-26 16:15:00",
+        "error": null
+      },
+      {
+        "seconds": 0.22,
+        "http": 200,
+        "time": "20:13:13",
+        "quotes": 46,
+        "trends": 11,
+        "flows": 0,
+        "total": 46,
+        "latest": "2026-11-26 16:15:00",
+        "error": null
+      },
+      {
+        "seconds": 0.173,
+        "http": 200,
+        "time": "20:13:16",
+        "quotes": 46,
+        "trends": 20,
+        "flows": 0,
+        "total": 46,
+        "latest": "2026-11-26 16:15:00",
+        "error": null
+      },
+      {
+        "seconds": 0.125,
+        "http": 200,
+        "time": "20:13:19",
+        "quotes": 46,
+        "trends": 28,
+        "flows": 0,
+        "total": 46,
+        "latest": "2026-11-26 16:15:00",
+        "error": null
+      },
+      {
+        "seconds": 0.129,
+        "http": 200,
+        "time": "20:13:22",
+        "quotes": 46,
+        "trends": 38,
+        "flows": 0,
+        "total": 46,
+        "latest": "2026-11-26 16:15:00",
+        "error": null
+      },
+      {
+        "seconds": 0.095,
+        "http": 200,
+        "time": "20:13:25",
+        "quotes": 46,
+        "trends": 46,
+        "flows": 0,
+        "total": 46,
+        "latest": "2026-11-26 16:15:00",
+        "error": null
+      }
+    ],
+    "note": "时间为本机收盘后HTTP响应耗时，两次首请求各在重启后发起，上游状态会变化。"
+  },
+  "endpoint_checks": [
+    {
+      "request": "resonance?date=2026-11-25&cutoff=10:30",
+      "http": 200,
+      "error": null,
+      "score": 4,
+      "band": "仅供观察 · 单股验证或数据未通过 300308、002463、002384、688256",
+      "signal_eligible": false,
+      "date": "2026-11-25",
+      "checks": [
+        [
+          "300308",
+          "收涨模型未超过方向基线"
+        ],
+        [
+          "002463",
+          "收涨模型未超过方向基线"
+        ],
+        [
+          "002384",
+          "收涨模型未超过方向基线"
+        ],
+        [
+          "688256",
+          "收涨模型未超过方向基线"
+        ]
+      ]
+    },
+    {
+      "request": "top?code=688256&date=2026-11-25&cutoff=10:30&train=35",
+      "http": 200,
+      "error": null,
+      "date": "2026-11-25",
+      "warnings": [],
+      "membership": {
+        "snapshot": "2026-07-18",
+        "anchor": "2026-09-29",
+        "point_in_time": true
+      }
+    },
+    {
+      "request": "predict?code=688256&cutoff=10:30",
+      "http": 200,
+      "error": null,
+      "band": [
+        -0.1,
+        6.13
+      ],
+      "date": "2026-11-26",
+      "advice": "观望(收涨模型未超过方向基线)",
+      "membership": {
+        "snapshot": "2026-07-18",
+        "anchor": "2026-08-25",
+        "point_in_time": true
+      }
+    }
+  ]
+}
