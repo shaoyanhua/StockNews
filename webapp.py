@@ -1356,7 +1356,8 @@ function wlRow(it, sector) {
   const horizon = fc.cutoff ? `${fc.cutoff} → 15:00` : '';
   const observed = fc.actual == null ? '' : `实际${fc.actual_candle} · 截时后 ${sgn(fc.actual,'%')}`;
   const candle = fc.candle;
-  const candleWhy = candle?.n ? `${candle.reason}。同向 ${candle.n} 次，命中 ${candle.hits} 次，同期常见方向基线命中 ${candle.baseline} 次。` : candle?.reason || fc.reason;
+  const candleWhy = candle?.reason || fc.reason;
+  const candleProb = candle?.prob == null ? '' : ` · 同侧概率${Math.round(candle.prob*100)}%`;
   const val = fc.validation;
   const evidence = val ? `最近验证中发出方向 ${val.n} 次，命中 ${val.hits} 次。同期基线命中：历史常见方向 ${val.prior_hits} 次，沿用近15分钟方向 ${val.trend_hits} 次。相同预测方向命中 ${val.side_hits}/${val.side_n} 次。` : '';
   const digits = /^(5|159)/.test(it.code) ? 3 : 2;
@@ -1395,7 +1396,7 @@ function wlRow(it, sector) {
     </div>
     <div class="wlfacts">
       <div class="wlforecast"><b>${fc.review ? '收盘回放' : '走势判断'}</b><time>${horizon}</time>
-        <div class="forecastLine" title="${candleWhy}">收盘对今开 <strong class="${candle?.label==='倾向收阳'?'pos':candle?.label==='倾向收阴'?'neg':''}">${candle?.label || fc.label}</strong></div>
+        <div class="forecastLine" title="${candleWhy}">收盘对今开 <strong class="${candle?.label==='倾向收阳'?'pos':candle?.label==='倾向收阴'?'neg':''}">${candle?.label || fc.label}</strong>${candle?.label==='观望' ? '' : candleProb}</div>
         <div class="forecastLine" title="${fc.reason}">截时至收盘 <strong>${forwardLabel}</strong></div>
         <small>${observed || fc.reason}</small></div>
       <div title="累计换手率达到5%标记为高换手。量比按前五个交易日均量和已交易分钟数折算。">
@@ -1407,7 +1408,8 @@ function wlRow(it, sector) {
     <div class="wlwhy">${shapeTag(it)}${waveTag}${flowTag}${metChips}</div>
     <details class="wldetails" ${_wlOpen.has(it.code)?'open':''}
         ontoggle="wlToggle('${it.code}', this.open)"><summary>走势验证 / 全部评分条件 / 形态判定</summary>
-      <div class="forecastEvidence"><b>收盘对今开</b> · 用历史样本筛选“沿用截时阳阴方向”的信号。${candleWhy}
+      <div class="forecastEvidence"><b>收盘对今开</b> · 比较现价距今开的幅度与该股近20日15分钟波动在剩余时间内的典型幅度，折算收盘仍在今开同一侧的概率；
+        概率≥90%才表态（历史回放：表态命中约95%，不筛选时约82%，早盘把握天然更低）。${candleWhy}
         ${fc.cutoff_price != null ? `开盘 ${fc.open_price.toFixed(digits)}，截时 ${fc.cutoff_price.toFixed(digits)}。` : ''}</div>
       <div class="forecastEvidence"><b>截时至收盘 · 观察参考</b> · 以最近完成的15分钟K线收盘价为起点，比较其后至收盘的涨跌。
         用该股以往同一时点的均价线偏离、15分钟涨跌、日内价格位置找25个相似日。

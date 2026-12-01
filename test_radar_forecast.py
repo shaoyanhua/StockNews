@@ -55,15 +55,40 @@ class ForecastTests(unittest.TestCase):
             bars["15:00"] = bar(100, (early + 100) / 2)
         result = f.assess(data, max(data), "09:45", True)
         self.assertEqual(result["label"], "倾向上行")
-        self.assertEqual(result["candle"]["label"], "倾向收阴")
         self.assertEqual(result["actual_candle"], "阴线")
         self.assertGreater(result["actual"], 0)
-        self.assertGreater(result["candle"]["hits"], result["candle"]["baseline"])
-        for bars in data.values():
-            bars["15:00"] = bar(100, 102)
-        rejected = f.assess(data, sorted(data)[-2], "09:45", False)["candle"]
-        self.assertEqual(rejected["label"], "观望")
-        self.assertEqual(rejected["baseline"], rejected["hits"])
+
+    def test_candle_requires_move_large_relative_to_remaining_volatility(self):
+        data = {}
+        for i in range(40):
+            day = (date(2026, 1, 1) + timedelta(days=i)).isoformat()
+            data[day] = {s: bar(100, 100) for s in f.SLOTS}
+            data[day]["09:45"], data[day]["10:00"] = bar(100, 100.1), bar(100.1, 100)
+        today = max(data)
+        sigma = f._intraday_sigma(data, today)
+        self.assertAlmostEqual(sigma, (2 * 0.1 ** 2 / 16) ** 0.5, places=3)
+        for slot, close, label in [("13:15", 101, "倾向收阳"), ("13:15", 99, "倾向收阴"),
+                                   ("13:15", 100.05, "观望"), ("14:45", 100.05, "倾向收阳"),
+                                   ("14:45", 100, "观望")]:
+            current = {s: bar(100, 100) for s in f.SLOTS}
+            current[slot] = bar(100, close)
+            candle = f._candle_forecast(current, slot, sigma)
+            self.assertEqual(candle["label"], label, (slot, close, candle))
+        # 同样的幅度，剩余时间越短越有把握
+        near = f._candle_forecast({**{s: bar(100, 100) for s in f.SLOTS}, "14:45": bar(100, 100.05)}, "14:45", sigma)
+        far = f._candle_forecast({**{s: bar(100, 100) for s in f.SLOTS}, "13:15": bar(100, 100.05)}, "13:15", sigma)
+        self.assertGreater(near["prob"], far["prob"])
+        self.assertEqual(f._candle_forecast({s: bar(100, 100) for s in f.SLOTS}, "10:00", None)["label"], "观望")
+        self.assertIn("不足", f._candle_forecast({s: bar(100, 101) for s in f.SLOTS}, "10:00", None)["reason"])
+
+    def test_candle_uses_only_prior_sessions_for_volatility(self):
+        data = sessions()
+        today = max(data)
+        before = f._intraday_sigma(data, today)
+        data[today]["14:45"] = bar(100, 130)
+        data["2099-01-01"] = data[today].copy()
+        self.assertEqual(f._intraday_sigma(data, today), before)
+        self.assertIsNone(f._intraday_sigma(sessions(19), "2026-02-01"))
 
     def test_flat_or_missing_observations_cannot_imply_a_decline(self):
         data = sessions()
