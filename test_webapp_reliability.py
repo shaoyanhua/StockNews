@@ -71,6 +71,14 @@ class MarketDataTests(unittest.TestCase):
         self.assertEqual(read({"price": 99}, dict(history, closes=list(range(160, 100, -1))))["trend"], "偏熊")
         self.assertEqual(read({"stamp": "20261126092500"})["phase"], "待判断")
 
+    def test_every_watchlist_stock_has_exactly_one_category(self):
+        codes = [c for c, _, _ in webapp.WATCHLIST]
+        listed = [c for members in webapp.CATEGORIES.values() for c in members]
+        self.assertEqual(sorted(listed), sorted(codes))      # 不漏、不重、不多
+        self.assertEqual({c for c in listed if webapp.CATEGORY_OF[c] == "银行红利防御"}, webapp.DEFENSIVE)
+        self.assertEqual(webapp.CATEGORIES["ETF"], [c for c, _, b in webapp.WATCHLIST if b == "ETF"])
+        self.assertTrue(webapp.FOCUS <= set(codes))
+
     def test_watchlist_synthesis_uses_only_covered_stocks(self):
         watch = [("600001", "甲", "芯片"), ("600002", "乙", "芯片"), ("600003", "丙", "芯片")]
         q = dict(stamp="20261126103000", qdate="2026-11-26", price=15, pct=1,

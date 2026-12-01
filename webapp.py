@@ -77,6 +77,25 @@ FOCUS = {"600183", "600176", "002916", "603986",
 
 MARKET_INDEX = "sh000300"
 
+# 普通监视栏的分类(每只票只归一类, 顺序即页面展示顺序)。WATCHLIST 的"赛道分支"是更细的
+# 产业链位置, 用于赛道轮动统计; 这里是看盘时的筛选视角。新增观察池股票必须在此归类
+# (test_webapp_reliability 校验每只恰好归一类)。
+CATEGORIES = OrderedDict([
+    ("ETF", ["588200", "560780", "515050", "159530"]),
+    ("半导体和芯片", ["603986", "688008", "001309", "301308", "300475", "600584", "002156"]),
+    ("光通信", ["300308", "300502", "300394", "603083", "600487", "688143"]),
+    ("元件材料半导体设备", [
+        "002463", "002916", "600183", "300476", "301217", "688655",   # PCB/CCL
+        "002384", "000636", "000725", "688629",                      # 精密制造/被动元件/面板/连接器
+        "600206", "688146", "688432", "600176", "002428", "000657",  # 材料/玻纤/稀有金属
+        "002371", "300604", "688120"]),                              # 半导体设备
+    ("机器人", ["688836"]),
+    ("国产替代", ["688256", "688041", "688825"]),                    # 国产算力芯片/存储
+    ("银行红利防御", ["601939", "601288", "601088", "600900", "601919", "601728", "601857"]),
+    ("其他", ["601138", "603259"]),                                  # 工业富联(服务器)/药明康德(CXO)
+])
+CATEGORY_OF = {code: cat for cat, codes in CATEGORIES.items() for code in codes}
+
 # 告警阈值(当日涨跌幅, 单位%)
 ALERT_WARN = -3.0        # 警戒
 ALERT_DANGER = -5.0      # 严重
@@ -732,6 +751,7 @@ def watchlist_run():
 
         items.append({
             "code": code, "name": q.get("name") or name, "branch": branch,
+            "category": CATEGORY_OF.get(code, "其他"),
             "quote_time": stamp.strftime("%Y-%m-%d %H:%M:%S") if stamp else None,
             "quote_current": bool(q), "quote_source": original.get("source"), "price": original.get("price"), "pct": pct, "turnover": turnover,
             "volume_lots": vol["lots"], "ma": trend["ma"], "ma_alignment": trend["alignment"],
@@ -836,6 +856,7 @@ def watchlist_run():
             "live_session": bool(current) and "09:30" <= now.strftime("%H:%M") < "15:00",
             "current_n": len(current), "trend_n": sum(it["trend_label"] != "数据不足" for it in items),
             "items": items, "sectors": sector_list, "market": market,
+            "categories": list(CATEGORIES),
             "strong": strong, "strong_n": len(strong), "total_n": len(items),
             "focus": focus, "focus_n": len(focus),
             "risk": risk,
@@ -965,6 +986,17 @@ button:hover { opacity:.9; } button:disabled { opacity:.5; cursor:wait; }
 .wlrow.strong { border-color:var(--up); box-shadow:inset 3px 0 0 var(--up); }
 .wllist { display:flex; flex-direction:column; gap:.5rem; }
 .wllisthead { font-size:.72rem; color:var(--muted); margin:.2rem 0 .1rem; }
+.wlfilter { display:flex; flex-wrap:wrap; gap:.3rem; margin:.35rem 0 .5rem; }
+.wlfilter button { font-size:.74rem; padding:.18rem .55rem; border-radius:12px; background:var(--panel);
+  color:var(--ink); border:1px solid var(--line); }
+.wlfilter button small { color:var(--muted); margin-left:.2rem; }
+.wlfilter button.on { background:var(--accent); color:#fff; border-color:var(--accent); }
+.wlfilter button.on small { color:#dfe4ee; }
+.wlgrouphead { display:flex; justify-content:space-between; align-items:baseline; margin:.7rem 0 .25rem;
+  padding:.2rem .1rem; border-bottom:2px solid var(--accent); font-size:.84rem; font-weight:700; color:var(--accent); }
+.wlgrouphead small { font-weight:400; font-size:.72rem; color:var(--muted); }
+.wlcat { display:inline-block; font-size:.62rem; padding:0 .3rem; border-radius:2px; margin-left:.25rem;
+  border:1px solid var(--line); color:var(--muted); vertical-align:middle; }
 .wlrow { background:var(--bg); border:1px solid var(--line); border-radius:6px;
   padding:.35rem .6rem; }
 .wlline, .wlhdrrow { display:grid; align-items:center; column-gap:.6rem;
@@ -1086,6 +1118,7 @@ button:hover { opacity:.9; } button:disabled { opacity:.5; cursor:wait; }
     </div>
     <div class="wlsectors" id="wlSectors"></div>
     <div class="wllisthead" id="wlListHead"></div>
+    <div class="wlfilter" id="wlFilter" role="group" aria-label="按分类筛选"></div>
     <div class="wllist" id="wlList"></div>
 </main>
 <script>
@@ -1350,7 +1383,7 @@ function wlTrendCell(v, label) {
 // 3秒重绘会重建DOM, 展开状态按code记住, 否则点开后立刻被收起。
 const _wlOpen = new Set();
 function wlToggle(code, open) { if (open) _wlOpen.add(code); else _wlOpen.delete(code); }
-function wlRow(it, sector) {
+function wlRow(it, sector, showCat) {
   const fc = it.forecast;
   const forwardLabel = {'倾向上行':'观察偏上','倾向下行':'观察偏下'}[fc.label] || fc.label;
   const horizon = fc.cutoff ? `${fc.cutoff} → 15:00` : '';
@@ -1384,7 +1417,7 @@ function wlRow(it, sector) {
   return `<div class="wlrow${rowCls}">
     <div class="wlline">
       <div class="wlscore ${scoreCls(it.score)}">${it.quote_current ? it.score.toFixed(1) : "—"}</div>
-      <div class="wlnamecell"><div class="wlname">${it.name}${it.is_focus?'<span class="focustag">重点</span>':''}<span class="wlbranch">${it.branch}</span></div>
+      <div class="wlnamecell"><div class="wlname">${it.name}${it.is_focus?'<span class="focustag">重点</span>':''}${showCat?`<span class="wlcat">${it.category}</span>`:''}<span class="wlbranch">${it.branch}</span></div>
         <div class="wlbranch" style="margin:0">${it.code} · ${it.quote_source || ""} ${it.quote_time || "行情缺失"}${it.quote_current ? "" : "（无有效现行情）"}</div></div>
       <div class="wlcell wlpct ${cls(it.pct)}" data-label="涨跌幅">${pctTxt}</div>
       <div class="wlcell" data-label="现价">${px}</div>
@@ -1461,6 +1494,50 @@ function notifyAlerts(d) {
   } catch (_) {}
 }
 let _wlTimer = null, _wlBusy = false;
+// 普通监视栏筛选: 全部(重点监视置顶, 其余按分类分组) / 仅重点监视 / 单个分类。选择记在浏览器里。
+// 服务端 items 已按评分降序, 这里只做过滤与分组, 不改组内顺序(重点监视优先用稳定排序)。
+let _wlFilter = 'all';
+try { _wlFilter = localStorage.getItem('wlFilter') || 'all'; } catch (_) {}
+function wlSetFilter(f) {
+  _wlFilter = f;
+  try { localStorage.setItem('wlFilter', f); } catch (_) {}
+  if (_wlLastData) wlRenderList(_wlLastData);
+}
+$('wlFilter').addEventListener('click', e => {
+  const b = e.target.closest('button[data-f]');
+  if (b) wlSetFilter(b.dataset.f);
+});
+function wlGroup(title, arr, row) {
+  if (!arr.length) return '';
+  const pcts = arr.filter(it => it.quote_current && it.pct != null).map(it => it.pct);
+  const avg = pcts.length ? pcts.reduce((a, b) => a + b, 0) / pcts.length : null;
+  return `<div class="wlgrouphead"><span>${title}</span><small>${arr.length} 只${avg == null ? '' :
+    ` · 平均 <span class="${cls(avg)}">${sgn(avg,'%')}</span>`}</small></div>` + arr.map(it => row(it)).join('');
+}
+function wlRenderList(d) {
+  const cats = d.categories;
+  if (_wlFilter !== 'all' && _wlFilter !== 'focus' && !cats.includes(_wlFilter)) _wlFilter = 'all';
+  const n = f => d.items.filter(f).length;
+  const chips = [['all', '全部', d.items.length], ['focus', '★重点监视', n(it => it.is_focus)],
+    ...cats.map(c => [c, c, n(it => it.category === c)])].filter(c => c[2] > 0);
+  $('wlFilter').innerHTML = chips.map(([key, label, count]) =>
+    `<button data-f="${key}" class="${key === _wlFilter ? 'on' : ''}">${label}<small>${count}</small></button>`).join('');
+  const sectors = new Map(d.sectors.map(s => [s.branch, s]));
+  const row = (it, showCat) => wlRow(it, sectors.get(it.branch), showCat);
+  const focus = d.items.filter(it => it.is_focus);
+  let html;
+  if (_wlFilter === 'focus') {
+    html = wlGroup('★ 重点监视', focus.slice().sort((a, b) => cats.indexOf(a.category) - cats.indexOf(b.category)),
+      it => row(it, true));
+  } else if (_wlFilter === 'all') {
+    html = wlGroup('★ 重点监视', focus, it => row(it, true)) + cats.map(c =>
+      wlGroup(c, d.items.filter(it => it.category === c && !it.is_focus), row)).join('');
+  } else {
+    const arr = d.items.filter(it => it.category === _wlFilter).sort((a, b) => b.is_focus - a.is_focus);
+    html = wlGroup(_wlFilter, arr, it => row(it, false));
+  }
+  $('wlList').innerHTML = WL_HDR + html;
+}
 async function refreshWatchlist() {
   syncMarketDay();
   refreshNotices();
@@ -1481,9 +1558,8 @@ async function refreshWatchlist() {
     notifyAlerts(d);
     $('wlStrong').innerHTML = wlStrongBox(d);
     $('wlSectors').innerHTML = wlSectorsBox(d);
-    $('wlListHead').textContent = `普通监视栏 · ${d.total_n} 只 · 按形态与资金评分降序 · 涨速单位为百分点 · 行情每3秒刷新，资金流每30秒更新`;
-    const sectors = new Map(d.sectors.map(s => [s.branch,s]));
-    $('wlList').innerHTML = WL_HDR + d.items.map(it => wlRow(it,sectors.get(it.branch))).join('');
+    $('wlListHead').textContent = `普通监视栏 · ${d.total_n} 只 · 重点监视置顶，组内按形态与资金评分降序 · 涨速单位为百分点 · 行情每3秒刷新，资金流每30秒更新`;
+    wlRenderList(d);
   } catch (e) {
     marketAuto = null;
     renderMarket(true);
