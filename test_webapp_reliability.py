@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 
 import requests
 
+from announcement_sample import count_notices
 import predict_updown as p
 import resistance_levels as levels
 import webapp
@@ -17,6 +18,111 @@ NOW = datetime(2026, 11, 26, 10, 30, tzinfo=p.MARKET_TZ)
 
 
 class MarketDataTests(unittest.TestCase):
+    def test_removed_prediction_endpoints_return_not_found(self):
+        handler = object.__new__(webapp.Handler)
+        handler._send = Mock()
+        for path in ("predict", "resonance", "continuation", "continuation_group", "top"):
+            handler.path = "/api/" + path + "?code=600000"
+            handler.do_GET()
+            self.assertEqual(handler._send.call_args.kwargs["status"], 404)
+
+    def test_auction_and_unfinished_close_do_not_enter_monitor(self):
+        close = NOW.replace(hour=15, minute=2)
+        self.assertFalse(webapp._monitor_quote_current(close.replace(hour=14, minute=59), close))
+        self.assertTrue(webapp._monitor_quote_current(close.replace(minute=0), close))
+        auction = NOW.replace(hour=9, minute=28)
+        self.assertFalse(webapp._monitor_quote_current(auction, auction))
+        self.assertEqual(webapp._trading_stamp(close.replace(hour=16)).strftime("%H:%M:%S"), "15:00:00")
+        self.assertEqual(webapp._trading_stamp(close.replace(hour=12)).strftime("%H:%M:%S"), "11:30:00")
+
+    def test_shape_does_not_infer_a_continuous_break_from_two_distant_samples(self):
+        quote = dict(price=99, vwap=100, open=98, last_close=100, high=102, low=97)
+        with patch.object(webapp, "_wl_day", {}):
+            for hm in ("10:00", "11:10"):
+                shape = webapp._shape_state("600000", quote, 2, hm)
+                self.assertIsNone(shape["conds"][1]["met"])
+                self.assertEqual(shape["below_min"], 0)
+            webapp._shape_state("600000", dict(quote, price=101), 2, "11:11")
+            shape = webapp._shape_state("600000", quote, 2, "11:12")
+            self.assertTrue(shape["conds"][1]["met"])
+
+    def test_absent_score_inputs_remain_unknown(self):
+        score, conditions = webapp._score_stock(None, {"label": "数据不足"}, {}, None)
+        self.assertEqual(score, 0)
+        self.assertTrue(all(c["met"] is None for c in conditions))
+
+    def test_ma_windows_use_available_sessions(self):
+        for n in (4, 5, 10, 19, 20, 25, 59, 60):
+            closes = list(range(1, n + 1))
+            ma = webapp._trend_features(closes)["ma"]
+            for window in (5, 10, 20, 60):
+                self.assertEqual(ma[window], n - (window - 1) / 2 if n >= window else None)
+
+    def test_market_phase_requires_confirming_evidence(self):
+        q = dict(stamp="20261126103000", price=159, pct=-1, vol=15)
+        history = dict(closes=list(range(100, 160)), avg5_vol=100)
+        def read(changes, hist=history):
+            return webapp._market_assessment(dict(q, **changes), hist, "2026-11-26")
+        self.assertEqual(read({})["phase"], "疑似良性洗盘")
+        self.assertEqual(read({"vol": None})["phase"], "回调待确认")
+        self.assertEqual(read({"pct": 2, "vol": 50})["phase"], "疑似主升浪")
+        self.assertEqual(read({"pct": -3}, {})["phase"], "暴跌")
+        self.assertEqual(read({}, {})["trend"], "待判断")
+        self.assertEqual(read({"price": 99}, dict(history, closes=list(range(160, 100, -1))))["trend"], "偏熊")
+        self.assertEqual(read({"stamp": "20261126092500"})["phase"], "待判断")
+
+    def test_watchlist_synthesis_uses_only_covered_stocks(self):
+        watch = [("600001", "甲", "芯片"), ("600002", "乙", "芯片"), ("600003", "丙", "芯片")]
+        q = dict(stamp="20261126103000", qdate="2026-11-26", price=15, pct=1,
+                 amount_wan=15, vwap=15, turnover=None)
+        quotes = {"600001": q, "600002": dict(q, turnover=0), "600003": dict(q, stamp="20261125150000")}
+        hist = {"closes": [10] * 60, "avg5_vol": 100}
+        flows = {"600001": dict(stamp=NOW, turnover=5.6, main_net_yi=-0.003),
+                 "600002": dict(stamp=NOW, turnover=6, main_net_yi=None),
+                 "600003": dict(stamp=NOW, turnover=7, main_net_yi=10)}
+        with patch.object(webapp, "WATCHLIST", watch), patch.object(webapp, "market_now", return_value=NOW), \
+                patch.object(webapp, "realtime_quotes", return_value=quotes), \
+                patch.object(webapp, "_trend_snapshots", return_value={"600001": hist, "600002": hist}), \
+                patch.object(webapp, "forecast_snapshots", return_value={}), \
+                patch.object(webapp, "_em_cached", return_value=flows), patch.object(webapp, "_wl_history", {}):
+            radar = webapp.watchlist_run()
+        items = {r["code"]: r for r in radar["items"]}
+        first = items["600001"]
+        self.assertEqual((first["turnover"], first["volume_lots"], first["vol_ratio"]), (5.6, 100, 4))
+        self.assertEqual(first["ma"][5], 11)
+        self.assertIn("高换手", first["tape_reading"])
+        self.assertEqual(items["600002"]["turnover"], 0)
+        self.assertIsNone(items["600003"]["turnover"])
+        sector, = radar["sectors"]
+        self.assertEqual((sector["net_yi"], sector["net_n"], sector["pool_n"]), (-0.003, 1, 3))
+        self.assertIsNone(sector["chg_5m"])
+        self.assertEqual(radar["market"]["trend"], "待判断")
+
+    def test_index_exchange_and_nullable_turnover_survive_quote_parsing(self):
+        fields = [""] * 40
+        fields[2:5] = ["000300", "10", "10"]
+        fields[30], fields[32] = "20261126103000", "0"
+        response = Mock()
+        response.content = ('v_sh000300="' + '~'.join(fields) + '";').encode()
+        with patch.object(p.S, "get", return_value=response) as get:
+            result = p.tencent_realtime(["sh000300"])
+        self.assertTrue(get.call_args.args[0].endswith("q=sh000300"))
+        self.assertIsNone(result["sh000300"]["turnover"])
+
+    def test_announcement_counts_use_publication_time_and_unique_articles(self):
+        base = dict(art_code="AN1", display_time="2026-11-26 09:00:00:123", title="业绩预增",
+                    codes=[{"stock_code": "600000"}])
+        rows = [base, base, dict(base, art_code="AN2", title="债务逾期"),
+                dict(base, art_code="AN3", title="业绩预增更正"),
+                dict(base, art_code="AN4", display_time="2026-11-26 11:00:00:000"),
+                dict(base, art_code="AN5", display_time="2026-11-25 11:00:00:000")]
+        result = count_notices(rows, NOW)
+        self.assertEqual((result["sample_n"], result["today_n"], result["positive"], result["negative"]),
+                         (5, 3, 1, 1))
+        self.assertTrue(result["hits"][0]["url"].endswith("600000/AN1.html"))
+        with self.assertRaises(ValueError):
+            count_notices([], NOW)
+
     def test_freshness_uses_session_clock(self):
         for hour, minute, stamp, expected in [
                 (10, 30, "20261126102500", False), (10, 30, "20261126102925", True),
@@ -72,22 +178,6 @@ class MarketDataTests(unittest.TestCase):
             self.assertTrue(audit["point_in_time"])
             _, _, early = p.industry_for_window(None, "600000", "2026-06-16", live=False)
             self.assertFalse(early["point_in_time"])
-
-    def test_incomplete_inputs_cannot_trigger_resonance(self):
-        stocks = [{"code": code, "date": "2026-11-25", "prob_up": 0.8,
-                   "quality": {"model_guard": None}, "features": {"main": 1, "board": 2}}
-                  for code, _, _ in webapp.RES_STOCKS]
-        extras = [{"branch": branch, "vwap_above": True, "amt": 2, "amt_prev": 1,
-                   "gap_up": True, "below_open": False} for _, _, branch in webapp.RES_STOCKS]
-        indices = {name: 0.1 for _, name in webapp.INDEX_SYMBOLS}
-        self.assertTrue(webapp.resonance_summary(stocks, extras, indices, "10:30")["signal_eligible"])
-        stocks[0]["quality"]["model_guard"] = "收涨模型未超过方向基线"
-        extras[1]["amt_prev"] = None
-        result = webapp.resonance_summary(stocks, extras, {"上证指数": 0.1}, "10:30")
-        self.assertFalse(result["signal_eligible"])
-        self.assertIn("仅供观察", result["band"])
-        self.assertEqual(sum(c["met"] is None for c in result["conds"]), 3)
-        self.assertIn("已收盘", webapp.resonance_summary(stocks, extras, indices, "15:00")["band"])
 
     def test_current_dated_ticks_refresh_and_never_freeze_in_cache(self):
         api = Mock()

@@ -203,18 +203,18 @@ def _prob(rows, key):
     return round((sum(v > 0 for v in vals) + 1) / (len(vals) + 2), 3) if vals else None
 
 
-def _nearest(rows, target, limit=25):
+def _nearest(rows, target, limit=25, feature_names=FEATURE_NAMES):
     if not rows:
         return []
     means, scales = {}, {}
-    for k in FEATURE_NAMES:
+    for k in feature_names:
         vals = [r["features"][k] for r in rows]
         means[k] = sum(vals) / len(vals)
         scales[k] = max(0.2, math.sqrt(sum((v - means[k]) ** 2 for v in vals) / len(vals)))
     for r in rows:
         r["distance"] = math.sqrt(sum(
-            ((r["features"][k] - target[k]) / scales[k]) ** 2 for k in FEATURE_NAMES
-        ) / len(FEATURE_NAMES))
+            ((r["features"][k] - target[k]) / scales[k]) ** 2 for k in feature_names
+        ) / len(feature_names))
     return sorted(rows, key=lambda r: r["distance"])[:min(limit, len(rows))]
 
 

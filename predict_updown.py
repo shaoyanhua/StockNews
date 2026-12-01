@@ -200,15 +200,20 @@ def atomic_cache(path, mode="w", **kwargs):
             os.unlink(tmp)
 
 
+def quote_symbol(code):
+    """指数可传带交易所的代码，避免 sh000300 与深市个股混淆。"""
+    return code if code.startswith(("sh", "sz", "bj")) else prefix(code) + code
+
+
 def _kline_cache_path(code, n, fq):
     suffix = fq or "raw"
-    return os.path.join(CACHE, f"tencent_kline_{prefix(code)}{code}_{suffix}_{n}.json")
+    return os.path.join(CACHE, f"tencent_kline_{quote_symbol(code)}_{suffix}_{n}.json")
 
 
 def _tencent_kline_bars(code, n=90, fq="qfq"):
     """日线按腾讯、东财、新浪及通过校验的本地缓存依次读取。"""
-    p = prefix(code)
-    url = f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={p}{code},day,,,{n},{fq}"
+    symbol = quote_symbol(code)
+    url = f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={symbol},day,,,{n},{fq}"
     cache_path = _kline_cache_path(code, n, fq)
     last_error = None
     for source in ("腾讯", "东财", "新浪"):
@@ -216,12 +221,12 @@ def _tencent_kline_bars(code, n=90, fq="qfq"):
             if source == "腾讯":
                 response = S.get(url, headers={"User-Agent": UA}, timeout=(3, 8))
                 response.raise_for_status()
-                stock = response.json()["data"][f"{p}{code}"]
+                stock = response.json()["data"][symbol]
                 bars = (stock.get(f"{fq}day") if fq else None) or stock.get("day")
             elif source == "新浪":
-                bars = sina_daily(p + code, n, fq)
+                bars = sina_daily(symbol, n, fq)
             else:
-                bars = em_daily(p + code, n, fq, market_now().date().isoformat())
+                bars = em_daily(symbol, n, fq, market_now().date().isoformat())
             if not bars:
                 raise ValueError("返回中没有日K数据")
             validate_bars(bars)
@@ -286,7 +291,7 @@ def tencent_realtime(codes, attempts=3, timeout=15):
     import time as _time
     out = {}
     for i in range(0, len(codes), 50):
-        batch = [prefix(c) + c for c in codes[i:i + 50]]
+        batch = {quote_symbol(c): c for c in codes[i:i + 50]}
         r = None
         for attempt in range(attempts):
             try:
@@ -308,11 +313,12 @@ def tencent_realtime(codes, attempts=3, timeout=15):
             stamp = quote_stamp(v[30])
             if not stamp or key not in batch or v[2] != key[2:]:
                 continue
-            def num(i):
+            def num(i, missing=0.0):
                 try:
-                    return float(v[i] or 0)
+                    value = float(v[i])
+                    return value if math.isfinite(value) else missing
                 except (ValueError, IndexError):
-                    return 0.0
+                    return missing
 
             try:
                 required = [float(v[i]) for i in (3, 4, 32)]
@@ -349,18 +355,19 @@ def tencent_realtime(codes, attempts=3, timeout=15):
                     cur_p = num(3)
                     vwap = min((cand_shou, cand_gu),
                                key=lambda c: abs(c - cur_p)) if cur_p else cand_shou
-            out[key[2:]] = {
+            turnover = num(38, None)
+            out[batch[key]] = {
                 "stamp": v[30], "qdate": stamp.date().isoformat(), "source": "腾讯",
                 "name": v[1], "price": num(3), "last_close": num(4), "open": num(5),
                 "pct": num(32), "high": num(33), "low": num(34),
                 "vol": vol_raw, "amount_wan": amount_wan, "vwap": vwap,
-                "turnover": num(38),
+                "turnover": turnover if turnover is not None and turnover >= 0 else None,
                 "bids": bids, "asks": asks, "depth_imbalance": depth_imbalance,
             }
     return out
 
 def sina_quotes(codes):
-    symbols = {prefix(c) + c: c for c in codes}
+    symbols = {quote_symbol(c): c for c in codes}
     r = S.get("https://hq.sinajs.cn/list=" + ",".join(symbols),
               headers={"User-Agent": UA, "Referer": "https://finance.sina.com.cn/"}, timeout=(2, 4))
     r.raise_for_status()

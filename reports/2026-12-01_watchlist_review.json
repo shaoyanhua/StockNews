@@ -1,0 +1,216 @@
+{
+  "复查日": "2026-12-01",
+  "回放区间": [
+    "2026-11-04",
+    "2026-12-01"
+  ],
+  "观察池家数": 49,
+  "口径": "20个交易日，每天09:45至14:45的15个已完成时点。各股各时点使用此前最多99个交易日；预测时不读取当日后续分钟线。观望计入检查总数，不计入发出信号的命中率。同股同日的多个时点及同日不同标的彼此相关。",
+  "行情核查": {
+    "日期": "2026-12-01",
+    "观察池报价与东财报价核对": [
+      "现价",
+      "涨跌幅",
+      "换手率",
+      "累计成交量"
+    ],
+    "观察池与东财原字段核对": [
+      "主力净额",
+      "特大单净额"
+    ],
+    "新浪前复权日线独立复算": [
+      "MA5",
+      "MA10",
+      "MA20",
+      "MA60"
+    ],
+    "新浪日成交量独立复算": [
+      "过去5日均量口径的收盘量比"
+    ],
+    "核对家数": 49,
+    "价格容差": 0.0005,
+    "涨跌及换手容差_百分点": [
+      0.011,
+      0.025
+    ],
+    "成交量容差_手": 1.1,
+    "均线容差_元": {
+      "股票": 0.011,
+      "ETF": 0.001
+    },
+    "量比容差": 0.015,
+    "分钟线与日线开收盘不一致的股日数": 0
+  },
+  "指标": {
+    "tested": "检查数",
+    "naive_all_hits": "全样本机械沿用截时阳阴方向的命中数",
+    "issued": "收盘对今开发出方向次数",
+    "correct": "收盘对今开命中数",
+    "naive_same_hits": "同一批已发信号中，机械沿用截时阳阴方向的命中数",
+    "forward": "截时至收盘观察方向次数",
+    "forward_hits": "观察方向命中数",
+    "momentum_hits": "相同观察样本中沿用最近15分钟方向的命中数"
+  },
+  "合计": {
+    "tested": 14700,
+    "naive_all_hits": 11863,
+    "issued": 8582,
+    "correct": 7018,
+    "naive_same_hits": 7018,
+    "forward": 23,
+    "forward_hits": 15,
+    "momentum_hits": 14
+  },
+  "分时点": {
+    "09:45": {
+      "tested": 980,
+      "issued": 304,
+      "correct": 203,
+      "naive_all_hits": 660,
+      "naive_same_hits": 203,
+      "forward": 1,
+      "forward_hits": 1,
+      "momentum_hits": 1
+    },
+    "10:00": {
+      "tested": 980,
+      "issued": 387,
+      "correct": 280,
+      "naive_all_hits": 720,
+      "naive_same_hits": 280,
+      "forward": 0,
+      "forward_hits": 0,
+      "momentum_hits": 0
+    },
+    "10:15": {
+      "tested": 980,
+      "issued": 464,
+      "correct": 328,
+      "naive_all_hits": 694,
+      "naive_same_hits": 328,
+      "forward": 1,
+      "forward_hits": 0,
+      "momentum_hits": 0
+    },
+    "10:30": {
+      "tested": 980,
+      "issued": 417,
+      "correct": 290,
+      "naive_all_hits": 690,
+      "naive_same_hits": 290,
+      "forward": 0,
+      "forward_hits": 0,
+      "momentum_hits": 0
+    },
+    "10:45": {
+      "tested": 980,
+      "issued": 512,
+      "correct": 349,
+      "naive_all_hits": 685,
+      "naive_same_hits": 349,
+      "forward": 0,
+      "forward_hits": 0,
+      "momentum_hits": 0
+    },
+    "11:00": {
+      "tested": 980,
+      "issued": 557,
+      "correct": 416,
+      "naive_all_hits": 737,
+      "naive_same_hits": 416,
+      "forward": 0,
+      "forward_hits": 0,
+      "momentum_hits": 0
+    },
+    "11:15": {
+      "tested": 980,
+      "issued": 620,
+      "correct": 474,
+      "naive_all_hits": 755,
+      "naive_same_hits": 474,
+      "forward": 1,
+      "forward_hits": 1,
+      "momentum_hits": 1
+    },
+    "11:30": {
+      "tested": 980,
+      "issued": 624,
+      "correct": 468,
+      "naive_all_hits": 753,
+      "naive_same_hits": 468,
+      "forward": 3,
+      "forward_hits": 3,
+      "momentum_hits": 2
+    },
+    "13:15": {
+      "tested": 980,
+      "issued": 641,
+      "correct": 541,
+      "naive_all_hits": 829,
+      "naive_same_hits": 541,
+      "forward": 3,
+      "forward_hits": 3,
+      "momentum_hits": 1
+    },
+    "13:30": {
+      "tested": 980,
+      "issued": 662,
+      "correct": 558,
+      "naive_all_hits": 830,
+      "naive_same_hits": 558,
+      "forward": 1,
+      "forward_hits": 1,
+      "momentum_hits": 1
+    },
+    "13:45": {
+      "tested": 980,
+      "issued": 681,
+      "correct": 605,
+      "naive_all_hits": 873,
+      "naive_same_hits": 605,
+      "forward": 0,
+      "forward_hits": 0,
+      "momentum_hits": 0
+    },
+    "14:00": {
+      "tested": 980,
+      "issued": 687,
+      "correct": 622,
+      "naive_all_hits": 893,
+      "naive_same_hits": 622,
+      "forward": 5,
+      "forward_hits": 2,
+      "momentum_hits": 4
+    },
+    "14:15": {
+      "tested": 980,
+      "issued": 691,
+      "correct": 618,
+      "naive_all_hits": 887,
+      "naive_same_hits": 618,
+      "forward": 0,
+      "forward_hits": 0,
+      "momentum_hits": 0
+    },
+    "14:30": {
+      "tested": 980,
+      "issued": 677,
+      "correct": 634,
+      "naive_all_hits": 921,
+      "naive_same_hits": 634,
+      "forward": 8,
+      "forward_hits": 4,
+      "momentum_hits": 4
+    },
+    "14:45": {
+      "tested": 980,
+      "issued": 658,
+      "correct": 632,
+      "naive_all_hits": 936,
+      "naive_same_hits": 632,
+      "forward": 0,
+      "forward_hits": 0,
+      "momentum_hits": 0
+    }
+  }
+}
