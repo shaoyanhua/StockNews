@@ -92,7 +92,7 @@ class MarketDataTests(unittest.TestCase):
                 patch.object(webapp, "realtime_quotes", return_value=quotes), \
                 patch.object(webapp, "_trend_snapshots", return_value={"600001": hist, "600002": hist}), \
                 patch.object(webapp, "forecast_snapshots", return_value={}), \
-                patch.object(webapp, "_em_cached", return_value=flows), patch.object(webapp, "minute_series", return_value=None), patch.object(webapp, "expected_ranges", return_value=None), patch.object(webapp, "prior_flows", return_value=None):
+                patch.object(webapp, "_em_cached", return_value=flows), patch.object(webapp, "minute_series", return_value=None), patch.object(webapp, "expected_ranges", return_value=None), patch.object(webapp, "prior_flows", return_value=None), patch.object(webapp, "today_flow_backup", return_value=None):
             radar = webapp.watchlist_run()
         items = {r["code"]: r for r in radar["items"]}
         first = items["600001"]

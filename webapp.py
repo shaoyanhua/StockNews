@@ -17,7 +17,7 @@ from predict_updown import (market_now, quote_current, quote_stamp, require_hist
                             _tencent_kline_bars, S, UA, RemoteDataError)
 from announcement_sample import notice_snapshot
 from radar_forecast import forecast_snapshots
-from live_feeds import minute_series, minute_changes, expected_ranges, prior_flows
+from live_feeds import minute_series, minute_changes, expected_ranges, prior_flows, today_flow_backup
 
 PORT = int(os.environ.get("STOCKNEWS_PORT", "8688"))
 
@@ -729,7 +729,10 @@ def watchlist_run():
         ranges = expected_ranges(code, today, now_hm) if q else None
         sn = snaps.get(code) or {}
         closes = sn.get("closes") or []
-        prior = _prior_days(closes, prior_flows(code, today)) if q else None
+        prior_flow = prior_flows(code, today) if q else None
+        prior = _prior_days(closes, prior_flow["main"] if prior_flow else None) if q else None
+        # 东财当日资金流缺失时的新浪备选(口径不同: 只展示, 不进评分/形态/强势判定)
+        alt_flow = today_flow_backup(code, today) if q and main_pct is None else None
         live_px = q.get("price")
         # 与盘中回测同口径: D-1序列 + 当前实时价。
         # 仅当行情确属今天才拼接: 盘前/休市日腾讯返回的"现价"就是昨收, 拼上去会让昨天
@@ -786,7 +789,10 @@ def watchlist_run():
             "volume_lots": vol["lots"], "ma": trend["ma"], "ma_alignment": trend["alignment"],
             "tape_reading": _tape_reading(vol, turnover, trend, pct),
             "forecast": forecasts.get(code, {"label": "观望", "reason": "缺少当日有效报价"}),
-            "ranges": ranges, "prior": prior, "rotation": _rotation_tag(prior, pct, main_pct),
+            "ranges": ranges, "prior": prior, "rotation": _rotation_tag(prior, pct, main_pct if main_pct is not None
+                                                          else alt_flow and alt_flow["main_pct"]),
+            "prior_flow_source": prior_flow["source"] if prior_flow else None,
+            "alt_flow": alt_flow, "minute_source": (minute_series(code) or {}).get("source"),
             "mcap_yi": f.get("mcap_yi"),
             "main_net_yi": f.get("main_net_yi"), "main_pct": main_pct,
             "super_net_yi": f.get("super_net_yi"),
@@ -1434,7 +1440,8 @@ function priorHtml(it) {
     + (r.main_yi == null ? '—' : `<span class="${cls(r.main_yi)}">${sgn(r.main_yi,'亿')}</span>`);
   const tagCls = {'轮动到':'up','延续关注':'up','资金退潮':'dn'}[it.rotation] || '';
   const tag = it.rotation ? `<span class="wltag ${tagCls}">${it.rotation}</span>` : '';
-  return `<div title="轮动到=前2日主力净流入不足2天、今日资金流入且上涨；延续关注=前2日连续净流入、今日仍流入上涨；资金退潮=前2日有净流入、今日资金未流入或下跌。仅描述，回测中前2日资金对当日涨幅无预测力。">
+  const src = it.prior_flow_source === '新浪' ? '（主力资金为新浪口径，东财不可达时的备选）' : '';
+  return `<div title="${src}轮动到=前2日主力净流入不足2天、今日资金流入且上涨；延续关注=前2日连续净流入、今日仍流入上涨；资金退潮=前2日有净流入、今日资金未流入或下跌。仅描述，回测中前2日资金对当日涨幅无预测力。">
     <b>${day(p[1], '昨')} ${tag}</b><small>${day(p[0], '前')}</small></div>`;
 }
 // 评分依据: 命中的条件常显, 完整条件(含未命中) + 形态判定五项放进折叠区。
@@ -1455,7 +1462,9 @@ function wlRow(it, sector, showCat) {
   const volume = it.volume_lots == null ? '—' : (it.volume_lots/10000).toFixed(2)+'万手';
   const waveTag = it.is_main_wave ? '<span class="wltag wave">⚡主升浪</span>' :
     `<span class="wltag">${it.trend_label}</span>`;
-  const flowTag = it.main_inflow ?
+  const flowTag = (it.main_pct == null && it.alt_flow) ?
+    `<span class="wltag ${it.alt_flow.main_pct > 0 ? 'flow' : ''}" title="东财资金流不可达，改用新浪口径（与东财数值不完全一致，只展示，不计入评分和强势判定）">资金(新浪) ${sgn(it.alt_flow.main_pct,'%')}</span>` :
+    it.main_inflow ?
     `<span class="wltag flow">✓资金流入${it.main_pct!=null?' '+it.main_pct.toFixed(1)+'%':''}</span>` :
     `<span class="wltag ${it.main_pct < 0 ? 'flowout' : ''}">${it.flow_label}</span>`;
   const pctTxt = it.pct===null||it.pct===undefined ? '—' : sgn(it.pct,'%');

@@ -1,6 +1,7 @@
 import time
 import unittest
 from datetime import date, timedelta
+from unittest.mock import Mock, patch
 
 import live_feeds as lf
 import webapp
@@ -80,6 +81,51 @@ class AsyncCacheTests(unittest.TestCase):
         time.sleep(0.1)
         self.assertEqual(cache.get("a", "d1"), {"day": "a"})
         self.assertIsNone(cache.get("a", "d2"))
+
+
+class FallbackSourceTests(unittest.TestCase):
+    def response(self, payload):
+        r = Mock()
+        r.json.return_value = payload
+        return r
+
+    def test_first_available_skips_failed_sources_and_raises_when_all_fail(self):
+        def down(key):
+            raise lf.requests.ConnectionError("blocked")
+        self.assertEqual(lf._first_available([down, lambda k: k * 2], 3, "x"), 6)
+        with self.assertRaises(ValueError):
+            lf._first_available([down, down], 3, "分钟走势")
+
+    def test_sina_minutes_keep_latest_day_only(self):
+        rows = [{"day": "2026-12-01 15:00:00", "close": "9"}, {"day": "2026-12-02 09:31:00", "close": "10"},
+                {"day": "2026-12-02 09:32:00", "close": "10.5"}]
+        with patch.object(lf.S, "get", return_value=self.response(rows)):
+            got = lf._fetch_minutes_sina("300502")
+        self.assertEqual(got, {"date": "2026-12-02", "prices": [("09:31", 10.0), ("09:32", 10.5)], "source": "新浪"})
+        self.assertEqual(lf.minute_changes(got, 10.5, "2026-12-02", "09:32")["chg_1m"], 5.0)
+
+    def test_sina_flow_is_oldest_first_and_uses_main_tier(self):
+        rows = [{"opendate": "2026-12-02", "r0_net": "-440363419", "r0_ratio": "-0.0244", "changeratio": "0.0048"},
+                {"opendate": "2026-12-01", "r0_net": "-2071144320", "r0_ratio": "-0.0977", "changeratio": "-0.081"}]
+        with patch.object(lf.S, "get", return_value=self.response(rows)):
+            got = lf.fetch_daily_flow_sina("300502")
+        self.assertEqual([r["date"] for r in got], ["2026-12-01", "2026-12-02"])
+        self.assertEqual((got[0]["main_yi"], got[0]["main_pct"], got[0]["pct"]), (-20.71, -9.77, -8.1))
+
+    def test_prior_flows_falls_back_to_sina_when_eastmoney_is_down(self):
+        sina = [{"date": "2026-11-30", "main_yi": -1.0}, {"date": "2026-12-01", "main_yi": 2.0},
+                {"date": "2026-12-02", "main_yi": 3.0}]
+
+        def eastmoney_down(code):
+            raise lf.requests.ConnectionError("reset")
+        sources = (("东财", eastmoney_down), ("新浪", lambda code: sina))
+        with patch.object(lf, "_FLOW_SOURCES", sources):
+            self.assertEqual(lf._flow_history("300502"), {"source": "新浪", "rows": sina})
+            cache = lf.AsyncCache(lf._flow_history, ttl=3600)
+            cache.get("300502", "2026-12-02")
+            time.sleep(0.2)
+            with patch.object(lf, "_prior", cache):
+                self.assertEqual(lf.prior_flows("300502", "2026-12-02"), {"main": [-1.0, 2.0], "source": "新浪"})
 
 
 class PriorDayTests(unittest.TestCase):

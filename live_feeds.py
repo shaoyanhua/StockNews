@@ -75,7 +75,21 @@ def _throttled(fetch, gap, cooldown):
     return wrapper
 
 
-# ── 分钟走势(腾讯逐分钟) ─────────────────────────────────────────────
+# 每类数据都有备选来源: 主源失败(限流/断连)时按顺序试下一个, 返回值带 "source" 供页面标注。
+# 主源各自限速并带冷却, 备选源同样; 全部失败才显示"—"。
+NETWORK_ERRORS = (requests.RequestException, ValueError, KeyError, TypeError, IndexError)
+
+
+def _first_available(sources, key, what):
+    for fetch in sources:
+        try:
+            return fetch(key)
+        except NETWORK_ERRORS:
+            continue
+    raise ValueError(f"{what}所有来源均不可用")
+
+
+# ── 分钟走势(腾讯逐分钟 -> 新浪1分钟线) ─────────────────────────────────────────────
 
 def _fetch_minutes(code):
     symbol = quote_symbol(code)
@@ -92,7 +106,27 @@ def _fetch_minutes(code):
     if not prices:
         raise ValueError("无分钟走势")
     d = data["date"]
-    return {"date": f"{d[:4]}-{d[4:6]}-{d[6:]}", "prices": prices}
+    return {"date": f"{d[:4]}-{d[4:6]}-{d[6:]}", "prices": prices, "source": "腾讯"}
+
+
+def _fetch_minutes_sina(code):
+    """新浪1分钟K线(时间为该分钟结束时刻, 取收盘价), 只保留最新一个交易日。"""
+    r = S.get("https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData",
+              params={"symbol": quote_symbol(code), "scale": 1, "ma": "no", "datalen": 300},
+              headers={"User-Agent": UA}, timeout=(3, 6))
+    r.raise_for_status()
+    rows = r.json()
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("无分钟走势")
+    day = rows[-1]["day"][:10]
+    prices = []
+    for row in rows:
+        price = float(row["close"])
+        if row["day"][:10] == day and math.isfinite(price) and price > 0:
+            prices.append((row["day"][11:16], price))
+    if not prices:
+        raise ValueError("无分钟走势")
+    return {"date": day, "prices": prices, "source": "新浪"}
 
 
 def _minute_ttl():
@@ -101,7 +135,10 @@ def _minute_ttl():
     return 60 if "09:30" <= now.strftime("%H:%M") < "11:31" or "13:00" <= now.strftime("%H:%M") < "15:01" else 1800
 
 
-_minutes = AsyncCache(_throttled(_fetch_minutes, gap=0.15, cooldown=300), ttl=_minute_ttl, retry=60, workers=1)
+_MINUTE_SOURCES = (_throttled(_fetch_minutes, gap=0.15, cooldown=300),
+                   _throttled(_fetch_minutes_sina, gap=0.15, cooldown=300))
+_minutes = AsyncCache(lambda code: _first_available(_MINUTE_SOURCES, code, "分钟走势"),
+                      ttl=_minute_ttl, retry=60, workers=1)
 
 
 def minute_series(code):
@@ -218,10 +255,48 @@ def fetch_daily_flow(code, limit=6):
     return rows
 
 
-_prior = AsyncCache(_throttled(fetch_daily_flow, FLOW_GAP, FLOW_COOLDOWN), ttl=1800, retry=FLOW_COOLDOWN, workers=1)
+def fetch_daily_flow_sina(code, limit=6):
+    """新浪资金流向日表(旧→新)。口径与东财不同(东财=超大单+大单, 新浪 r0=其"主力"档):
+    实测同一只票符号一致约4/5、幅度有差, 只能作备选展示, 不能与东财数值混用或混入评分。"""
+    symbol = ("sh" if code.startswith(("6", "9", "5")) else "sz") + code
+    r = S.get("https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/MoneyFlow.ssl_qsfx_zjlrqs",
+              params={"page": 1, "num": limit, "sort": "opendate", "asc": 0, "daima": symbol},
+              headers={"User-Agent": UA}, timeout=(3, 6))
+    r.raise_for_status()
+    rows = [{"date": row["opendate"], "main_yi": round(float(row["r0_net"]) / 1e8, 2),
+             "main_pct": round(float(row["r0_ratio"]) * 100, 2), "pct": round(float(row["changeratio"]) * 100, 2)}
+            for row in r.json()]
+    if not rows:
+        raise ValueError("无资金流")
+    return rows[::-1]
+
+
+_FLOW_SOURCES = (("东财", _throttled(fetch_daily_flow, FLOW_GAP, FLOW_COOLDOWN)),
+                 ("新浪", _throttled(fetch_daily_flow_sina, 0.3, 300)))
+
+
+def _flow_history(code):
+    for source, fetch in _FLOW_SOURCES:
+        try:
+            return {"source": source, "rows": fetch(code)}
+        except NETWORK_ERRORS:
+            continue
+    raise ValueError("资金流所有来源均不可用")
+
+
+_prior = AsyncCache(_flow_history, ttl=1800, retry=180, workers=1)
+_today_flow = AsyncCache(lambda code: fetch_daily_flow_sina(code, 1)[-1],
+                         ttl=90, retry=60, workers=1)
 
 
 def prior_flows(code, day):
-    """day 之前最近两个交易日的主力净流入(亿, 旧→新)；不足两天返回 None。"""
-    rows = [r for r in _prior.get(code, token=day) or [] if r["date"] < day][-2:]
-    return [r["main_yi"] for r in rows] if len(rows) == 2 else None
+    """day 之前最近两个交易日的主力净流入: {"main": [旧, 新](亿), "source": "东财"|"新浪"}；不足两天返回 None。"""
+    cached = _prior.get(code, token=day)
+    rows = [r for r in (cached or {}).get("rows", []) if r["date"] < day][-2:]
+    return {"main": [r["main_yi"] for r in rows], "source": cached["source"]} if len(rows) == 2 else None
+
+
+def today_flow_backup(code, day):
+    """东财当日资金流不可达时的新浪备选(新浪口径): {"main_yi","main_pct"}；非当日数据不给。"""
+    row = _today_flow.get(code)
+    return row if row and row["date"] == day else None
