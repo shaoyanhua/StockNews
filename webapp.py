@@ -111,11 +111,17 @@ ALERT_DANGER = -5.0      # 严重
 # 多日移动止盈: 现价自近 TRAIL_DAYS 个交易日(含今日)最高价的回撤, 与按个股波动定的阈值 X 比较。
 # 7/31 中船特气从+9%砸到-14%, 当日跌幅告警在前半段完全不响, 回撤告警能更早触发。
 # 固定5%对高波动成长股太紧(日波动4~5%, 97%的持仓40日内都会触发, 之后91%又涨回卖价上方),
-# 所以 X = 3×ATR14(占收盘价%), 限制在 [TRAIL_MIN, TRAIL_MAX]; 回撤≥X 第一批减仓, ≥2X 第二批。
-# 回测与取舍见 research_trailing_stop.py。
+# 所以 X = 2×ATR14(占收盘价%), 限制在 [TRAIL_MIN, TRAIL_MAX]; 回撤≥X 第一批减仓, ≥2X 第二批。
+# 上限取10%而不是15%: 近期波动极大(ETF日波动也有5~6%), 3×ATR 几乎全部顶在15%、第二批要30%才响, 太迟。
+# 是否按牛熊切换档位, 在 research_stop_regime.py 里测过: 大盘信号(沪深300年线/MA60、创业板MA60、池内广度)
+# 要么滞后到下跌结束(年线9月才转熊, 个股6月底已见顶), 要么牛市里频繁误触发、少赚近一半, 没有稳定改善,
+# 因此不切换, 全程用同一档。该档(2×ATR, 5~10%, 第二批2X)在含牛熊的完整周期里收益与"不止损"相当、
+# 最大回撤约为其1/3(样本仅一轮牛熊, 牛市段比3×ATR档少赚约14个点)。
+# 回测与取舍见 research_trailing_stop.py / research_random_portfolio.py / research_stop_regime.py。
 TRAIL_DAYS = 20
-TRAIL_ATR_MULT = 3.0
-TRAIL_MIN, TRAIL_MAX = 5.0, 15.0
+TRAIL_ATR_MULT = 2.0
+TRAIL_MIN, TRAIL_MAX = 5.0, 10.0
+TRAIL_SECOND = 2.0                  # 第二批减仓线 = TRAIL_SECOND × X
 TRAIL_ATR_DAYS = 14
 
 _wl_lock = threading.Lock()        # 守护雷达的采样状态和共享缓存
@@ -604,28 +610,30 @@ def _shape_state(code, q, main_pct, now_hm):
 TRAIL_ALIGN_TOL = 0.01      # 日线最后收盘与报价"昨收"允许的相对偏差(除权/过期会超出)
 
 
-def _trail_stop(highs, lows, closes, live_high, price, last_close=None):
+def _trail_stop(highs, lows, closes, live_high, price, last_close=None, params=None):
     """多日移动止盈。返回 {peak, dd, x, level, degraded}: peak=近20日最高价(含今日盘中高点),
-    dd=现价较其回撤%, x=第一批减仓线%(3×ATR14, 限 5~15%), level: ''|'warn'(dd≤-x)|'danger'(dd≤-2x)。
+    dd=现价较其回撤%, x=第一批减仓线%(2×ATR14, 限 5~10%), level: ''|'warn'(dd≤-x)|'danger'(dd≤-2x)。
     日线不可用、或最后收盘与报价昨收对不上(除权后未复权/数据过期会把高点算错, 引发假告警或漏告警)时,
-    退化为只看今日高点、阈值取下限, degraded=True, 保证行情源异常时仍有告警且页面能看出已降级。"""
+    退化为只看今日高点、阈值取下限, degraded=True, 保证行情源异常时仍有告警且页面能看出已降级。
+    params=(ATR倍数, 下限%, 上限%, 第二批倍数) 可覆盖默认档位(回测与按趋势切换档位用)。"""
     if not price:
         return None
+    mult, lo, hi, second = params or (TRAIL_ATR_MULT, TRAIL_MIN, TRAIL_MAX, TRAIL_SECOND)
     usable = bool(highs and lows and closes and len(highs) == len(lows) == len(closes) > TRAIL_ATR_DAYS)
     if usable and last_close:
         usable = abs(closes[-1] / last_close - 1) <= TRAIL_ALIGN_TOL
     history = list(highs[-(TRAIL_DAYS - 1):]) if usable else []
     peak = max(history + [live_high or price, price])
-    x = TRAIL_MIN
+    x = lo
     if usable:
         n = TRAIL_ATR_DAYS
         ranges = [max(highs[k], closes[k - 1]) - min(lows[k], closes[k - 1])
                   for k in range(len(closes) - n, len(closes))]
-        x = min(TRAIL_MAX, max(TRAIL_MIN, TRAIL_ATR_MULT * math.fsum(ranges) / n / closes[-1] * 100))
+        x = min(hi, max(lo, mult * math.fsum(ranges) / n / closes[-1] * 100))
     dd = (price / peak - 1) * 100
-    level = "danger" if dd <= -2 * x else "warn" if dd <= -x else ""
-    return {"peak": round(peak, 3), "dd": round(dd, 2), "x": round(x, 1), "level": level,
-            "degraded": not usable}
+    level = "danger" if dd <= -second * x else "warn" if dd <= -x else ""
+    return {"peak": round(peak, 3), "dd": round(dd, 2), "x": round(x, 1), "second": round(second * x, 1),
+            "level": level, "degraded": not usable}
 
 
 def _alert_of(pct, trail):
@@ -1368,7 +1376,7 @@ function wlAlertBox(d) {
   if (!d.alerts || !d.alerts.length)
     return `<div class="wlfocusbox"><div class="wlfocustitle">
       <span>${d.focus_stale && d.focus_stale.length ? "重点行情不全 · 已覆盖标的无告警" : "✅ 重点监视 · 无告警"}</span>
-      <small>阈值 跌3%警戒 / 跌5%严重 / 自20日高点回撤达减仓线(3倍ATR, 5~15%)</small></div>${stale}${degraded}</div>`;
+      <small>阈值 跌3%警戒 / 跌5%严重 / 自20日高点回撤达减仓线(2倍ATR, 5~10%)</small></div>${stale}${degraded}</div>`;
   const onlyWarn = d.danger_n === 0;
   const rows = d.alerts.map(it => `<div class="wlalertrow ${it.alert}">
       <span class="wlalertname">${it.alert==='danger'?'🔴':'🟡'} ${it.name}
@@ -1388,7 +1396,7 @@ function wlFocusBox(d) {
     const mark = it.alert === 'danger' ? '🔴' : (it.alert === 'warn' ? '🟡' : '·');
     return `<div class="wlfocusrow">
       <span class="nm">${mark} ${it.name}${shapeTag(it)}${it.vol_warn?volTag(it):''}</span>
-      <span class="dd" title="${it.trail ? `自近20日高点 ${it.trail.peak} 回撤；第一批减仓线 -${it.trail.x}%，第二批 -${(it.trail.x*2).toFixed(1)}%（3倍ATR，限5~15%）` : '行情不足，无法计算'}">${dd}</span>
+      <span class="dd" title="${it.trail ? `自近20日高点 ${it.trail.peak} 回撤；第一批减仓线 -${it.trail.x}%，第二批 -${it.trail.second}%（2倍ATR，限5~10%）` : '行情不足，无法计算'}">${dd}</span>
       <span class="pc ${cls(it.pct)}">${it.pct===null?'—':sgn(it.pct,'%')}</span>
     </div>`;
   }).join('');

@@ -142,17 +142,21 @@ class TrailStopTests(unittest.TestCase):
         return [100 + spread / 2] * n, [100 - spread / 2] * n, [100.0] * n
 
     def test_threshold_scales_with_volatility_and_is_clamped(self):
-        for spread, expected in ((1, 5.0), (3, 9.0), (8, 15.0)):
+        for spread, expected in ((1, 5.0), (3, 6.0), (8, 10.0)):
             highs, lows, closes = self.history(spread)
             self.assertEqual(webapp._trail_stop(highs, lows, closes, 100, 100)["x"], expected)
 
     def test_two_batches_measured_from_multi_day_high(self):
         highs, lows, closes = self.history(3)
         highs[-17] = 120                                  # 17个交易日前的高点(在20日窗口内、ATR窗口外)
-        self.assertEqual(webapp._trail_stop(highs, lows, closes, 101, 112)["level"], "")     # -6.7% < 9%
-        self.assertEqual(webapp._trail_stop(highs, lows, closes, 101, 108)["level"], "warn")  # -10%
-        stop = webapp._trail_stop(highs, lows, closes, 101, 98)                              # -18.3% ≥ 18%
+        self.assertEqual(webapp._trail_stop(highs, lows, closes, 101, 115)["level"], "")     # -4.2% < 6%
+        self.assertEqual(webapp._trail_stop(highs, lows, closes, 101, 108)["level"], "warn")  # -10% ≥ 6%
+        stop = webapp._trail_stop(highs, lows, closes, 101, 100)                             # -16.7% ≥ 12%
+        self.assertEqual(stop["second"], 12.0)
         self.assertEqual((stop["peak"], stop["level"]), (120, "danger"))
+        # 可按参数切换档位(回测用): 3倍ATR、上限15% 时 X=9%
+        wide = webapp._trail_stop(highs, lows, closes, 101, 108, params=(3.0, 5.0, 15.0, 2.0))
+        self.assertEqual((wide["x"], wide["level"]), (9.0, "warn"))
 
     def test_peak_window_excludes_old_highs_and_includes_today(self):
         highs, lows, closes = self.history(3, n=40)

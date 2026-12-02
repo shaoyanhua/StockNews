@@ -51,7 +51,7 @@ def stop_signal(hist, bar, fixed):
     return s["level"] if s else ""
 
 
-def simulate(data, dates, start, end, rule, rng, fixed=None):
+def simulate(data, dates, start, end, rule, rng, fixed=None, signal=None):
     """返回组合收益率(含费用)。rule: 'hold' | 'stop'。"""
     codes = list(data)
     days = [d for d in dates if start <= d <= end]
@@ -83,7 +83,8 @@ def simulate(data, dates, start, end, rule, rng, fixed=None):
             if j == 0:
                 continue
             prev = series[c][j - 1]
-            level = stop_signal(series[c][:j - 1], prev, fixed)
+            level = (signal(series[c][:j - 1], prev) if signal
+                     else stop_signal(series[c][:j - 1], prev, fixed))
             if not level:
                 continue
             open_px = data[c][d]["open"]
