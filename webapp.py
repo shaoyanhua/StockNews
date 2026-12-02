@@ -45,6 +45,7 @@ WATCHLIST = [
     ("603083", "剑桥科技", "光模块"), ("688655", "迅捷兴", "PCB/CCL"),
     ("688836", "宇树科技", "人形机器人"),
     ("688825", "长鑫科技", "存储"), ("688629", "华丰科技", "连接器"),
+    ("688820", "盛合晶微", "封测"),
     # ETF: 价格3位小数, 东财个股资金流多半缺失(显示"资金数据缺"), 评分按缺失口径计
     ("588200", "科创芯片ETF嘉实", "ETF"), ("560780", "半导体设备ETF广发", "ETF"),
     ("515050", "通信ETF华夏", "ETF"), ("159530", "机器人ETF易方达", "ETF"),
@@ -65,10 +66,16 @@ WATCHLIST = [
     ("601919", "中远海控", "红利/防御"),   # 运输 67% +0.54%
     ("601728", "中国电信", "红利/防御"),   # 运营商 67% +0.71%
     ("601857", "中国石油", "红利/防御"),   # 石油 61% +1.01%
+    # ── 大盘风向参考(非交易标的) ──
+    # 保险不进红利/防御篮子(见上: 险资重仓权益, 大盘大跌时自己也跌, 会稀释避险信号),
+    # 但保险股常被当作大盘/情绪的风向标, 单列一只龙头做观察参考。
+    ("601318", "中国平安", "保险/大盘参考"),
 ]
 
 # 风向标标的: 计入赛道统计与避险信号, 但排除出"当前强势"(它们不是可切入方向)
 DEFENSIVE = {"601939", "601288", "601088", "600900", "601919", "601728", "601857"}
+# 大盘风向参考: 不进强势榜, 也不计入成长/防御的风格对比
+REFERENCE = {"601318"}
 
 # 重点监视对象: 持仓/待买核心票, 跌幅达阈值立即告警
 FOCUS = {"600183", "600176", "002916", "603986",
@@ -83,7 +90,7 @@ MARKET_INDEX = "sh000300"
 # (test_webapp_reliability 校验每只恰好归一类)。
 CATEGORIES = OrderedDict([
     ("ETF", ["588200", "560780", "515050", "159530"]),
-    ("半导体和芯片", ["603986", "688008", "001309", "301308", "300475", "600584", "002156"]),
+    ("半导体和芯片", ["603986", "688008", "001309", "301308", "300475", "600584", "002156", "688820"]),
     ("光通信", ["300308", "300502", "300394", "603083", "600487", "688143"]),
     ("元件材料半导体设备", [
         "002463", "002916", "600183", "300476", "301217", "688655",   # PCB/CCL
@@ -93,6 +100,7 @@ CATEGORIES = OrderedDict([
     ("机器人", ["688836"]),
     ("国产替代", ["688256", "688041", "688825"]),                    # 国产算力芯片/存储
     ("银行红利防御", ["601939", "601288", "601088", "600900", "601919", "601728", "601857"]),
+    ("大盘参考", ["601318"]),                                         # 中国平安(保险风向标)
     ("其他", ["601138", "603259"]),                                  # 工业富联(服务器)/药明康德(CXO)
 ])
 CATEGORY_OF = {code: cat for cat, codes in CATEGORIES.items() for code in codes}
@@ -764,7 +772,7 @@ def watchlist_run():
             "chg_1m": mom.get("chg_1m"), "chg_5m": mom.get("chg_5m"), "chg_15m": mom.get("chg_15m"),
             "speed_label": mom.get("speed_label"),
             "score": score, "conds": conds,
-            "is_strong": (code not in DEFENSIVE
+            "is_strong": (code not in DEFENSIVE | REFERENCE
                           and _is_strong(score, trend.get("label"), pct, main_pct)),
             "is_defensive": code in DEFENSIVE,
             "is_focus": code in FOCUS,
@@ -808,7 +816,7 @@ def watchlist_run():
     # ── 避险信号 ──
     # 风格相对强弱只由价格计算；资金占比另列，并保留实际覆盖家数。
     dfs = [x for x in items if x["is_defensive"] and x["pct"] is not None]
-    grw = [x for x in items if not x["is_defensive"] and x["pct"] is not None]
+    grw = [x for x in items if not x["is_defensive"] and x["code"] not in REFERENCE and x["pct"] is not None]
     risk = None
     if dfs and grw:
         d_pct = sum(x["pct"] for x in dfs) / len(dfs)
@@ -1055,8 +1063,9 @@ button:hover { opacity:.9; } button:disabled { opacity:.5; cursor:wait; }
 .noticebox summary,.marketpanel summary { cursor:pointer; }
 .noticebox a { color:var(--accent); }
 .wlpanel { container:radar / inline-size; }
-.wlfacts { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,15rem),1fr));
-  gap:.3rem .85rem; margin:.4rem 0; padding:.35rem 0; border-block:1px solid var(--line); font-size:.77rem; }
+.wlfacts { display:flex; flex-wrap:wrap; align-items:flex-start;
+  gap:.3rem 1.6rem; margin:.4rem 0; padding:.35rem 0; border-block:1px solid var(--line); font-size:.77rem; }
+.wlfacts > div { flex:0 1 auto; min-width:0; }
 .wlfacts small { display:block; font-size:.7rem; color:#625e58; }
 .wlfacts b { font-weight:600; font-variant-numeric:tabular-nums; }
 .maValue { display:inline-block; }
