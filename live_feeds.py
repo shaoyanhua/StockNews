@@ -1,0 +1,227 @@
+"""普通监视栏的短周期数据源: 分钟走势、未来波动区间、前两日涨跌与主力资金。
+
+三者都不阻塞报价响应: get() 立即返回已有值, 过期后在线程池里补取。"""
+import math
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+import requests
+
+from predict_updown import S, UA, market_now, quote_symbol
+
+DAY_BARS = 48                  # 每个交易日的5分钟K线数(09:35 … 15:00)
+RANGE_DAYS = 20                # 估算波动区间所用的前序完整交易日数
+RANGE_QUANTILE = 0.8           # 区间覆盖概率: 实际波动落在 ±区间 内的把握
+RANGE_SPAN = 1                 # 同一时点前后各取几根K线一并统计, 增加样本
+MINUTE_WINDOWS = (1, 5, 15)    # 页面展示的分钟走势窗口
+
+
+class AsyncCache:
+    """get(key, token) 立即返回缓存值; 超过 ttl 或 token 变化(如换日)时后台补取。
+    补取失败保留旧值(token 未变时), 并在 retry 秒后再试。"""
+
+    def __init__(self, fetch, ttl, retry=60, workers=3):
+        self._fetch, self._ttl, self._retry = fetch, ttl, retry
+        self._pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="stocknews-feed")
+        self._lock = threading.Lock()
+        self._data = {}
+        self._pending = set()
+
+    def get(self, key, token=None):
+        now = time.monotonic()
+        with self._lock:
+            stamp, value, cached_token = self._data.get(key, (-math.inf, None, None))
+            if cached_token != token:
+                value = None
+            ttl = self._ttl() if callable(self._ttl) else self._ttl
+            if key not in self._pending and (now - stamp >= ttl or cached_token != token):
+                self._pending.add(key)
+                self._pool.submit(self._run, key, token)
+            return value
+
+    def _run(self, key, token):
+        try:
+            value = self._fetch(key)
+        except (requests.RequestException, ValueError, KeyError, TypeError, IndexError):
+            value = None
+        with self._lock:
+            self._pending.discard(key)
+            _, old, old_token = self._data.get(key, (-math.inf, None, None))
+            if value is not None:
+                self._data[key] = (time.monotonic(), value, token)
+            else:
+                self._data[key] = (time.monotonic() - (self._ttl() if callable(self._ttl) else self._ttl) + self._retry,
+                                   old if old_token == token else None, token)
+
+
+def _throttled(fetch, gap, cooldown):
+    """串行取数、请求间隔 gap 秒; 网络层失败(被限流/断连)后整体冷却 cooldown 秒, 不再继续冲击。
+    腾讯 ifzq 与东财对高频请求会直接 501/断连, 且同一域名上页面既有的日K、资金流也会一起受影响。"""
+    lock = threading.Lock()
+    blocked_until = [0.0]
+
+    def wrapper(key):
+        with lock:
+            if time.monotonic() < blocked_until[0]:
+                raise ValueError("数据源冷却中")
+            try:
+                return fetch(key)
+            except requests.RequestException:
+                blocked_until[0] = time.monotonic() + cooldown
+                raise
+            finally:
+                time.sleep(gap)
+    return wrapper
+
+
+# ── 分钟走势(腾讯逐分钟) ─────────────────────────────────────────────
+
+def _fetch_minutes(code):
+    symbol = quote_symbol(code)
+    r = S.get("https://web.ifzq.gtimg.cn/appstock/app/minute/query", params={"code": symbol},
+              headers={"User-Agent": UA}, timeout=(2, 4))
+    r.raise_for_status()
+    data = r.json()["data"][symbol]["data"]
+    prices = []
+    for line in data["data"]:
+        hm, price = line.split()[:2]
+        price = float(price)
+        if math.isfinite(price) and price > 0:
+            prices.append((f"{hm[:2]}:{hm[2:]}", price))
+    if not prices:
+        raise ValueError("无分钟走势")
+    d = data["date"]
+    return {"date": f"{d[:4]}-{d[4:6]}-{d[6:]}", "prices": prices}
+
+
+def _minute_ttl():
+    """交易中每分钟刷新一次; 午休/收盘后分钟线不再变化, 半小时一次即可。"""
+    now = market_now()
+    return 60 if "09:30" <= now.strftime("%H:%M") < "11:31" or "13:00" <= now.strftime("%H:%M") < "15:01" else 1800
+
+
+_minutes = AsyncCache(_throttled(_fetch_minutes, gap=0.15, cooldown=300), ttl=_minute_ttl, retry=60, workers=1)
+
+
+def minute_series(code):
+    return _minutes.get(code)
+
+
+def _clock_minutes(hm):
+    return int(hm[:2]) * 60 + int(hm[3:5])
+
+
+def minute_changes(series, price, day, hm):
+    """现价相对前 N 个交易分钟(跳过午休)的变化%。分钟线落后于报价超过1分钟、或不是当日, 一律不给。"""
+    none = {f"chg_{n}m": None for n in MINUTE_WINDOWS}
+    if not series or series["date"] != day or not price:
+        return none
+    points = series["prices"]
+    if abs(_clock_minutes(hm) - _clock_minutes(points[-1][0])) > 1:
+        return none
+    return {f"chg_{n}m": round((price / points[-1 - n][1] - 1) * 100, 2) if len(points) > n else None
+            for n in MINUTE_WINDOWS}
+
+
+# ── 未来5分钟/15分钟/至收盘的典型波动区间(新浪5分钟线) ────────────────
+
+def _fetch_range_table(key):
+    code, day = key
+    r = S.get("https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData",
+              params={"symbol": quote_symbol(code), "scale": 5, "ma": "no", "datalen": 1200},
+              headers={"User-Agent": UA}, timeout=(3, 10))
+    r.raise_for_status()
+    rows = r.json()
+    table = range_table(rows, day) if isinstance(rows, list) else None
+    if table is None:
+        raise ValueError("5分钟线不足")
+    return table
+
+
+def _complete_sessions(rows):
+    days = {}
+    for r in rows:
+        days.setdefault(r["day"][:10], []).append(float(r["close"]))
+    return {d: closes for d, closes in sorted(days.items()) if len(closes) == DAY_BARS}
+
+
+def _quantile(values, q):
+    values = sorted(values)
+    return values[min(len(values) - 1, int(q * len(values)))]
+
+
+def range_table(rows, day):
+    """day 之前最近 RANGE_DAYS 个完整交易日里, 每个时点(第 i 根5分钟K线收盘)之后的涨跌幅绝对值分位数(%)。
+    table[i] = (未来5分钟, 未来15分钟, 至收盘)；样本不足返回 None。"""
+    sessions = _complete_sessions(rows)
+    prior = [closes for d, closes in sessions.items() if d < day][-RANGE_DAYS:]
+    if len(prior) < RANGE_DAYS:
+        return None
+    table = []
+    for i in range(DAY_BARS - 1):
+        samples = ([], [], [])
+        for closes in prior:
+            for j in range(max(0, i - RANGE_SPAN), min(DAY_BARS - 1, i + RANGE_SPAN + 1)):
+                for out, end in zip(samples, (j + 1, min(j + 3, DAY_BARS - 1), DAY_BARS - 1)):
+                    out.append(abs(closes[end] / closes[j] - 1) * 100)
+        table.append(tuple(round(_quantile(s, RANGE_QUANTILE), 2) for s in samples))
+    return table
+
+
+_ranges = AsyncCache(_fetch_range_table, ttl=4 * 3600, retry=120, workers=3)
+
+
+def bar_index(hm):
+    """最近一根已完成的5分钟K线下标(09:35→0, 11:30→23, 13:05→24, 15:00→47); 09:35 前为 None。"""
+    m = _clock_minutes(hm)
+    if m < _clock_minutes("09:35"):
+        return None
+    if m < _clock_minutes("11:30"):
+        return (m - _clock_minutes("09:35")) // 5
+    if m < _clock_minutes("13:05"):
+        return 23
+    return min(DAY_BARS - 1, 24 + (m - _clock_minutes("13:05")) // 5)
+
+
+def expected_ranges(code, day, hm):
+    """{"h5","h15","hc"} 三个周期的80%波动区间(±%), 无数据返回 None; 15:00 后为空字典。"""
+    i = bar_index(hm)
+    if i is None:
+        return None
+    if i == DAY_BARS - 1:
+        return {}
+    table = _ranges.get((code, day))
+    return dict(zip(("h5", "h15", "hc"), table[i])) if table else None
+
+
+# ── 前两个交易日的主力净流入(东财日级资金流) ───────────────────────────
+# 东财对高频请求会直接断连(整个 push2/push2his 一并被封, 影响页面既有的资金流刷新),
+# 所以这里单线程慢速取数: 每只每天一次, 请求间隔 FLOW_GAP 秒, 一旦失败暂停 FLOW_COOLDOWN 秒。
+FLOW_GAP = 0.6
+FLOW_COOLDOWN = 600
+
+
+def fetch_daily_flow(code, limit=6):
+    """东财日级资金流(旧→新): 日期、涨跌幅%、主力净流入(亿)、主力净占比%。"""
+    market = 1 if code.startswith(("6", "9", "5")) else 0
+    r = S.get("https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get",
+              params={"secid": f"{market}.{code}", "lmt": limit, "klt": 101, "fields1": "f1,f2,f3,f7",
+                      "fields2": "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61,f62,f63"},
+              headers={"User-Agent": UA, "Referer": "https://quote.eastmoney.com/"}, timeout=(3, 6))
+    r.raise_for_status()
+    rows = []
+    for line in r.json()["data"]["klines"]:
+        p = line.split(",")
+        rows.append({"date": p[0], "main_yi": round(float(p[1]) / 1e8, 2),
+                     "main_pct": float(p[6]), "pct": float(p[12])})
+    return rows
+
+
+_prior = AsyncCache(_throttled(fetch_daily_flow, FLOW_GAP, FLOW_COOLDOWN), ttl=1800, retry=FLOW_COOLDOWN, workers=1)
+
+
+def prior_flows(code, day):
+    """day 之前最近两个交易日的主力净流入(亿, 旧→新)；不足两天返回 None。"""
+    rows = [r for r in _prior.get(code, token=day) or [] if r["date"] < day][-2:]
+    return [r["main_yi"] for r in rows] if len(rows) == 2 else None

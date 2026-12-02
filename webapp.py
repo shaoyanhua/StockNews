@@ -17,6 +17,7 @@ from predict_updown import (market_now, quote_current, quote_stamp, require_hist
                             _tencent_kline_bars, S, UA, RemoteDataError)
 from announcement_sample import notice_snapshot
 from radar_forecast import forecast_snapshots
+from live_feeds import minute_series, minute_changes, expected_ranges, prior_flows
 
 PORT = int(os.environ.get("STOCKNEWS_PORT", "8688"))
 
@@ -104,10 +105,8 @@ ALERT_DANGER = -5.0      # 严重
 ALERT_DRAWDOWN = -5.0
 
 _wl_lock = threading.Lock()        # 守护雷达的采样状态和共享缓存
-_wl_history = {}                   # code -> [(ts, pct), ...] 近20分钟滚动样本, 用于算涨速变化
 _wl_trend_cache = {}               # code -> (ts, trend_dict) 日线趋势判断, 10分钟缓存(日线口径变化慢)
 _wl_day = {}                       # code -> 当日累计状态(资金峰值/首个VWAP/破线计数), 跨日自动重置
-_WL_HIST_WINDOW = 1200             # 滚动样本保留窗口(秒)
 _WL_TREND_TTL = 600                # 趋势快照缓存有效期(秒)
 
 
@@ -297,36 +296,11 @@ def _classify_wave(trend, pct):
     return "调整/破位", False
 
 
-def _momentum(code, pct, observed=None):
-    """近5/15分钟涨速变化: 服务端维护滚动样本自算, 不依赖额外接口。"""
-    now = observed if observed is not None else time.time()
-    with _wl_lock:
-        hist = _wl_history.setdefault(code, [])
-        if pct is not None and (not hist or now > hist[-1][0]):
-            hist.append((now, pct))
-        cutoff = now - _WL_HIST_WINDOW
-        while hist and hist[0][0] < cutoff:
-            hist.pop(0)
-        snap = list(hist)
-
-    def delta(seconds, max_age=None):
-        if pct is None:
-            return None
-        target = now - seconds
-        cand = [(t, p) for t, p in snap if t <= target]
-        if not cand:
-            return None
-        # 短周期要求样本贴近目标时刻, 否则(轮询停过/刚启动)会拿很旧的样本冒充6秒走势
-        if max_age is not None and target - cand[-1][0] > max_age:
-            return None
-        return round(pct - cand[-1][1], 2)
-
-    d6, d20 = delta(6, 6), delta(20, 10)
-    d5, d15 = delta(300, 30), delta(900, 30)
-    if pct is None:
-        speed_label = "行情数据缺"
-    elif d5 is None:
-        speed_label = "首次采样"
+def _momentum(changes):
+    """近1/5/15个交易分钟的价格变化(来自逐分钟走势, 见 live_feeds.minute_changes) + 涨速档位。"""
+    d5 = changes.get("chg_5m")
+    if d5 is None:
+        speed_label = "采样中"
     elif d5 >= 1.0:
         speed_label = "加速上涨"
     elif d5 >= 0.2:
@@ -337,8 +311,7 @@ def _momentum(code, pct, observed=None):
         speed_label = "转弱"
     else:
         speed_label = "加速下跌"
-    return {"chg_6s": d6, "chg_20s": d20, "chg_5m": d5, "chg_15m": d15,
-            "speed_label": speed_label}
+    return dict(changes, speed_label=speed_label)
 
 
 def _score_stock(pct, trend, mom, main_pct):
@@ -652,6 +625,26 @@ def _is_strong(score, label, pct, main_pct):
                 or (main_pct is not None and main_pct >= 1))
 
 
+def _prior_days(closes, flows):
+    """前两个交易日(旧→新)的涨跌幅(前复权收盘价算)与主力净流入(亿, 东财不可达时为 None)。"""
+    if len(closes) < 3:
+        return None
+    pcts = ((closes[-2] / closes[-3] - 1) * 100, (closes[-1] / closes[-2] - 1) * 100)
+    return [{"pct": round(pct, 2), "main_yi": main} for pct, main in zip(pcts, flows or (None, None))]
+
+
+def _rotation_tag(prior, pct, main_pct):
+    """前两日主力净流入天数 + 今日是否资金流入且上涨 -> 轮动状态。纯描述, 不是预测:
+    research_prior_flow.py 回测, 前2日资金流入天数对当日超额涨幅无预测力(0/1/2天: -0.15/-0.28/+0.03%, 误差±0.2~0.3%)。"""
+    if not prior or main_pct is None or pct is None or any(p["main_yi"] is None for p in prior):
+        return None
+    inflow_days = sum(p["main_yi"] > 0 for p in prior)
+    today_in = main_pct > 0 and pct > 0
+    if today_in:
+        return "延续关注" if inflow_days == 2 else "轮动到"
+    return "资金退潮" if inflow_days >= 1 else None
+
+
 def _monitor_quote_current(stamp, now):
     if not quote_current(stamp, now):
         return False
@@ -696,11 +689,12 @@ def watchlist_run():
         f = flows.get(code) or {}
         pct = q.get("pct")
         main_pct = f.get("main_pct")
-        mom = _momentum(code, pct, trading_stamp.timestamp() if q else None)
-        if q and now_hm == "15:00" and mom["chg_5m"] is None:
-            mom["speed_label"] = "缺收盘前样本"
+        mom = _momentum(minute_changes(minute_series(code), q.get("price"), today, now_hm)
+                        if q else {})
+        ranges = expected_ranges(code, today, now_hm) if q else None
         sn = snaps.get(code) or {}
         closes = sn.get("closes") or []
+        prior = _prior_days(closes, prior_flows(code, today)) if q else None
         live_px = q.get("price")
         # 与盘中回测同口径: D-1序列 + 当前实时价。
         # 仅当行情确属今天才拼接: 盘前/休市日腾讯返回的"现价"就是昨收, 拼上去会让昨天
@@ -757,6 +751,7 @@ def watchlist_run():
             "volume_lots": vol["lots"], "ma": trend["ma"], "ma_alignment": trend["alignment"],
             "tape_reading": _tape_reading(vol, turnover, trend, pct),
             "forecast": forecasts.get(code, {"label": "观望", "reason": "缺少当日有效报价"}),
+            "ranges": ranges, "prior": prior, "rotation": _rotation_tag(prior, pct, main_pct),
             "mcap_yi": f.get("mcap_yi"),
             "main_net_yi": f.get("main_net_yi"), "main_pct": main_pct,
             "super_net_yi": f.get("super_net_yi"),
@@ -766,8 +761,7 @@ def watchlist_run():
             "is_main_wave": bool(trend.get("is_main_wave")),
             "ret20_pct": trend.get("ret20_pct"),
             "ext_from_high20_pct": trend.get("ext_from_high20_pct"),
-            "chg_6s": mom.get("chg_6s"), "chg_20s": mom.get("chg_20s"),
-            "chg_5m": mom.get("chg_5m"), "chg_15m": mom.get("chg_15m"),
+            "chg_1m": mom.get("chg_1m"), "chg_5m": mom.get("chg_5m"), "chg_15m": mom.get("chg_15m"),
             "speed_label": mom.get("speed_label"),
             "score": score, "conds": conds,
             "is_strong": (code not in DEFENSIVE
@@ -1068,9 +1062,11 @@ button:hover { opacity:.9; } button:disabled { opacity:.5; cursor:wait; }
 .maValue { display:inline-block; }
 .wlforecast { border-left:3px solid var(--accent); padding-left:.5rem; }
 .wlforecast b { color:#324464; font-size:.9rem; }
-.wlforecast time { font-size:.72rem; font-weight:400; color:var(--muted); margin-left:.4rem; }
-.forecastLine { display:flex; align-items:baseline; gap:.4rem; }
-.forecastLine strong { font-size:.83rem; }
+.horizons { display:flex; gap:.9rem; margin:.1rem 0; }
+.hz { display:flex; flex-direction:column; line-height:1.3; }
+.hz i { font-style:normal; font-size:.68rem; color:var(--muted); }
+.hz strong { font-size:.88rem; }
+.hz small { font-size:.68rem; }
 .forecastEvidence { color:#5d606a; font-size:.76rem; margin:.4rem 0; }
 @container radar (max-width:720px) {
   .wlhdrrow { display:none; }
@@ -1154,7 +1150,7 @@ function condRow(c) {
 }
 function scoreCls(s) { return s >= 7 ? 'wl-strong' : (s >= 4 ? 'wl-mid' : 'wl-weak'); }
 const WL_SPEED_ICON = {'加速上涨':'⏫','温和走强':'↗','走平':'→','转弱':'↘','加速下跌':'⏬',
-  '首次采样':'…','行情数据缺':'?'};
+  '采样中':'…','行情数据缺':'?'};
 const cnCalendar = new Intl.DateTimeFormat('sv-SE', {timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit'});
 let marketDay = '', marketAuto = null;
 function syncMarketDay() {
@@ -1236,7 +1232,7 @@ function sectorFlow(s) {
   return `样本${direction}${amount}元（${s.net_n}/${s.pool_n}只）`;
 }
 function sectorChange(s) {
-  return s?.chg_5m == null ? '近5分待采样' : `近5分均涨幅变化 ${sgn(s.chg_5m,'个百分点')}（${s.chg_n}/${s.pool_n}只）`;
+  return s?.chg_5m == null ? '近5分待采样' : `近5分钟均涨跌 ${sgn(s.chg_5m,'%')}（${s.chg_n}/${s.pool_n}只）`;
 }
 function wlSectorRow(s) {
   const pctTxt = s.avg_pct === null || s.avg_pct === undefined ? '—' : sgn(s.avg_pct, '%');
@@ -1280,7 +1276,7 @@ function toggleSectors() {
 }
 function wlStrongRow(it) {
   const pctTxt = it.pct===null||it.pct===undefined ? '—' : sgn(it.pct,'%');
-  const chg5 = it.chg_5m == null ? '' : ` ${sgn(it.chg_5m,'个百分点')}`;
+  const chg5 = it.chg_5m == null ? '' : ` ${sgn(it.chg_5m,'%')}`;
   const flowTxt = it.main_pct!=null
     ? `资金${sgn(it.main_pct,'%')}` : it.flow_label;
   return `<div class="wlstrongrow">
@@ -1375,9 +1371,35 @@ function volTag(it) {
   return `<span class="voltag ${c}" title="同时段量比(已按已交易时长折算), 不计入评分">`
     + `${it.vol_label} ${it.vol_ratio.toFixed(2)}</span>`;
 }
-// 短周期走势单元格: 涨幅变化(百分点), 无足够样本时显示"—"
-function wlTrendCell(v, label) {
-  return `<div class="wlcell ${cls(v)}" data-label="${label}（百分点）">${v == null ? '—' : sgn(v)}</div>`;
+// 分钟走势单元格: 现价相对近N个交易分钟前的涨跌%, 分钟线暂不可用时显示"—"
+function wlTrendCell(v, label, extra) {
+  return `<div class="wlcell ${cls(v)}" data-label="近${label}涨跌">${v == null ? '—' : sgn(v, '%')}${extra || ''}</div>`;
+}
+// 走势判断: 未来5分钟/15分钟/至收盘, 只用 看涨/看跌/横盘 三态。
+// 回测(32日×49股×3.9万样本): 5/15分钟方向样本外命中≈49%、IC≈0.02, 无预测力, 故这两档恒为横盘,
+// 只给"80%概率不超过±x%"的波动区间(样本外覆盖率79.7%/80.3%); 至收盘仅在方向模型通过历史验证时才表态。
+const HORIZONS = [['h5','5分钟'],['h15','15分钟'],['hc','至收盘']];
+function horizonHtml(fc, ranges) {
+  const side = {'倾向上行':['看涨','pos'],'倾向下行':['看跌','neg']}[fc.label] || ['横盘',''];
+  if (ranges && !Object.keys(ranges).length) return '<span class="hz"><strong>已收盘</strong></span>';
+  return HORIZONS.map(([key, name]) => {
+    const r = ranges?.[key];
+    const [word, c] = key === 'hc' ? side : ['横盘',''];
+    const tip = r == null ? '波动区间加载中' : `80%的概率涨跌幅不超过±${r.toFixed(2)}%（同股近20日同时段统计）`;
+    return `<span class="hz" title="${tip}"><i>${name}</i><strong class="${c}">${word}</strong>`
+      + `<small>${r == null ? '—' : '±' + r.toFixed(2) + '%'}</small></span>`;
+  }).join('');
+}
+// 前2日涨跌与主力净流入: 用于看今天是否轮动到。仅描述, 回测前2日资金对当日涨幅无预测力。
+function priorHtml(it) {
+  const p = it.prior;
+  if (!p) return `<div><b>前2日</b><small>日线数据加载中</small></div>`;
+  const day = (r, name) => `${name} <span class="${cls(r.pct)}">${sgn(r.pct,'%')}</span> 主力`
+    + (r.main_yi == null ? '—' : `<span class="${cls(r.main_yi)}">${sgn(r.main_yi,'亿')}</span>`);
+  const tagCls = {'轮动到':'up','延续关注':'up','资金退潮':'dn'}[it.rotation] || '';
+  const tag = it.rotation ? `<span class="wltag ${tagCls}">${it.rotation}</span>` : '';
+  return `<div title="轮动到=前2日主力净流入不足2天、今日资金流入且上涨；延续关注=前2日连续净流入、今日仍流入上涨；资金退潮=前2日有净流入、今日资金未流入或下跌。仅描述，回测中前2日资金对当日涨幅无预测力。">
+    <b>${day(p[1], '昨')} ${tag}</b><small>${day(p[0], '前')}</small></div>`;
 }
 // 评分依据: 命中的条件常显, 完整条件(含未命中) + 形态判定五项放进折叠区。
 // 3秒重绘会重建DOM, 展开状态按code记住, 否则点开后立刻被收起。
@@ -1385,14 +1407,11 @@ const _wlOpen = new Set();
 function wlToggle(code, open) { if (open) _wlOpen.add(code); else _wlOpen.delete(code); }
 function wlRow(it, sector, showCat) {
   const fc = it.forecast;
-  const forwardLabel = {'倾向上行':'观察偏上','倾向下行':'观察偏下'}[fc.label] || fc.label;
-  const horizon = fc.cutoff ? `${fc.cutoff} → 15:00` : '';
-  const observed = fc.actual == null ? '' : `实际${fc.actual_candle} · 截时后 ${sgn(fc.actual,'%')}`;
   const candle = fc.candle;
   const candleWhy = candle?.reason || fc.reason;
-  const candleProb = candle?.prob == null ? '' : ` · 同侧概率${Math.round(candle.prob*100)}%`;
-  const val = fc.validation;
-  const evidence = val ? `最近验证中发出方向 ${val.n} 次，命中 ${val.hits} 次。同期基线命中：历史常见方向 ${val.prior_hits} 次，沿用近15分钟方向 ${val.trend_hits} 次。相同预测方向命中 ${val.side_hits}/${val.side_n} 次。` : '';
+  const sure = {'倾向收阳':['今日大概率收阳','pos'],'倾向收阴':['今日大概率收阴','neg']}[candle?.label];
+  const sureLine = sure ? `<small class="${sure[1]}" title="${candleWhy}">${sure[0]} · 把握${Math.round(candle.prob*100)}%</small>` : '';
+  const observed = fc.actual_candle ? `<small>今日实际收${{'阳线':'阳','阴线':'阴'}[fc.actual_candle] || '平'}</small>` : '';
   const digits = /^(5|159)/.test(it.code) ? 3 : 2;
   const averages = [5,10,20,60].map(n =>
     `<span class="maValue">MA${n} ${it.ma[n] == null ? '—' : it.ma[n].toFixed(digits)}</span>`).join('　');
@@ -1421,39 +1440,38 @@ function wlRow(it, sector, showCat) {
         <div class="wlbranch" style="margin:0">${it.code} · ${it.quote_source || ""} ${it.quote_time || "行情缺失"}${it.quote_current ? "" : "（无有效现行情）"}</div></div>
       <div class="wlcell wlpct ${cls(it.pct)}" data-label="涨跌幅">${pctTxt}</div>
       <div class="wlcell" data-label="现价">${px}</div>
-      ${wlTrendCell(it.chg_6s,'6秒')}
-      ${wlTrendCell(it.chg_20s,'20秒')}
-      <div class="wlcell ${cls(it.chg_5m)}" data-label="5分（百分点）">${it.chg_5m == null ? '—' : sgn(it.chg_5m)}<small>${speed}</small></div>
+      ${wlTrendCell(it.chg_1m,'1分钟')}
+      ${wlTrendCell(it.chg_5m,'5分钟',`<small>${speed}</small>`)}
+      ${wlTrendCell(it.chg_15m,'15分钟')}
       <div class="wlcell volcell" style="text-align:left" data-label="估算量比">${volTag(it) || '—'}</div>
       ${supCell}
     </div>
     <div class="wlfacts">
-      <div class="wlforecast"><b>${fc.review ? '收盘回放' : '走势判断'}</b><time>${horizon}</time>
-        <div class="forecastLine" title="${candleWhy}">收盘对今开 <strong class="${candle?.label==='倾向收阳'?'pos':candle?.label==='倾向收阴'?'neg':''}">${candle?.label || fc.label}</strong>${candle?.label==='观望' ? '' : candleProb}</div>
-        <div class="forecastLine" title="${fc.reason}">截时至收盘 <strong>${forwardLabel}</strong></div>
-        <small>${observed || fc.reason}</small></div>
+      <div class="wlforecast">
+        <div class="horizons" title="${fc.reason || ''}">${horizonHtml(fc, it.ranges)}</div>
+        ${fc.review ? observed : sureLine}</div>
       <div title="累计换手率达到5%标记为高换手。量比按前五个交易日均量和已交易分钟数折算。">
         <b>${it.tape_reading}</b><small>成交量 ${volume}　换手率 ${turnover}</small></div>
       <div title="个股前复权日K，盘中以最新价估算。多头为MA5＞MA10＞MA20，空头反向。">
         <b>${it.ma_alignment}</b><small>${averages}</small></div>
+      ${priorHtml(it)}
       <div><b>${it.branch === 'ETF' ? '跨行业ETF组' : it.branch} · ${sectorFlow(sector)}</b><small>观察池轮动 · ${sectorChange(sector)}</small></div>
     </div>
     <div class="wlwhy">${shapeTag(it)}${waveTag}${flowTag}${metChips}</div>
     <details class="wldetails" ${_wlOpen.has(it.code)?'open':''}
         ontoggle="wlToggle('${it.code}', this.open)"><summary>走势验证 / 全部评分条件 / 形态判定</summary>
-      <div class="forecastEvidence"><b>收盘对今开</b> · 比较现价距今开的幅度与该股近20日15分钟波动在剩余时间内的典型幅度，折算收盘仍在今开同一侧的概率；
-        概率≥90%才表态（历史回放：表态命中约95%，不筛选时约82%，早盘把握天然更低）。${candleWhy}
-        ${fc.cutoff_price != null ? `开盘 ${fc.open_price.toFixed(digits)}，截时 ${fc.cutoff_price.toFixed(digits)}。` : ''}</div>
-      <div class="forecastEvidence"><b>截时至收盘 · 观察参考</b> · 以最近完成的15分钟K线收盘价为起点，比较其后至收盘的涨跌。
-        用该股以往同一时点的均价线偏离、15分钟涨跌、日内价格位置找25个相似日。
-        历史信号逐日向前验证，方向命中须超过两条基线，概率误差须低于历史频率基线。${fc.reason}。${evidence}</div>
+      <div class="forecastEvidence"><b>走势判断口径</b> · 5分钟/15分钟：回测方向无预测力，恒为横盘，仅给80%波动区间
+        （同股近20日同时段，样本外覆盖率80%）。至收盘：25个同股同刻相似日投票，须通过逐日向前验证才表态，否则横盘。
+        “今日大概率收阳/阴”：现价距今开的幅度相对剩余时间的典型波动，收盘仍在今开同侧的概率≥90%才显示（回放命中约96%）。
+        ${candleWhy}${fc.cutoff_price != null ? `开盘 ${fc.open_price.toFixed(digits)}，截时 ${fc.cutoff_price.toFixed(digits)}。` : ''}</div>
       <div class="condlist">${(it.conds||[]).map(condRow).join('')}</div>
       ${shapeHtml?`<div class="condlist">${shapeHtml}</div>`:''}</details>
   </div>`;
 }
 const WL_HDR = `<div class="wlhdrrow"><span>评分</span><span>股票</span><span>涨跌幅</span>
-  <span>现价</span><span title="近6秒涨幅变化">6秒</span><span title="近20秒涨幅变化">20秒</span>
-  <span title="近5分钟涨幅变化 + 涨速判断">5分钟</span>
+  <span>现价</span><span title="现价相对1个交易分钟前的涨跌%">近1分钟</span>
+  <span title="现价相对5个交易分钟前的涨跌% + 涨速判断">近5分钟</span>
+  <span title="现价相对15个交易分钟前的涨跌%">近15分钟</span>
   <span style="text-align:left" title="同时段量比, 对比前5日均量, 不计入评分">量能(量比)</span>
   <span title="东财特大单当日净流入累计">特大资金</span></div>`;
 // 告警去重: 同一只票在同一告警级别下只提醒一次, 升级(warn->danger)会再提醒一次,
@@ -1558,7 +1576,7 @@ async function refreshWatchlist() {
     notifyAlerts(d);
     $('wlStrong').innerHTML = wlStrongBox(d);
     $('wlSectors').innerHTML = wlSectorsBox(d);
-    $('wlListHead').textContent = `普通监视栏 · ${d.total_n} 只 · 重点监视置顶，组内按形态与资金评分降序 · 涨速单位为百分点 · 行情每3秒刷新，资金流每30秒更新`;
+    $('wlListHead').textContent = `普通监视栏 · ${d.total_n} 只 · 重点监视置顶，组内按形态与资金评分降序 · 1/5/15分钟为近N个交易分钟的价格涨跌% · 行情每3秒刷新，资金流每30秒更新`;
     wlRenderList(d);
   } catch (e) {
     marketAuto = null;
