@@ -90,6 +90,44 @@ class PriorDayTests(unittest.TestCase):
         self.assertIsNone(webapp._prior_days([10, 11], [1, 2]))
 
 
+class TrailStopTests(unittest.TestCase):
+    def history(self, spread, n=30):
+        """每日收盘100, 日内高低各偏离 spread/2 -> ATR≈spread%。"""
+        return [100 + spread / 2] * n, [100 - spread / 2] * n, [100.0] * n
+
+    def test_threshold_scales_with_volatility_and_is_clamped(self):
+        for spread, expected in ((1, 5.0), (3, 9.0), (8, 15.0)):
+            highs, lows, closes = self.history(spread)
+            self.assertEqual(webapp._trail_stop(highs, lows, closes, 100, 100)["x"], expected)
+
+    def test_two_batches_measured_from_multi_day_high(self):
+        highs, lows, closes = self.history(3)
+        highs[-17] = 120                                  # 17个交易日前的高点(在20日窗口内、ATR窗口外)
+        self.assertEqual(webapp._trail_stop(highs, lows, closes, 101, 112)["level"], "")     # -6.7% < 9%
+        self.assertEqual(webapp._trail_stop(highs, lows, closes, 101, 108)["level"], "warn")  # -10%
+        stop = webapp._trail_stop(highs, lows, closes, 101, 98)                              # -18.3% ≥ 18%
+        self.assertEqual((stop["peak"], stop["level"]), (120, "danger"))
+
+    def test_peak_window_excludes_old_highs_and_includes_today(self):
+        highs, lows, closes = self.history(3, n=40)
+        highs[-25] = 200                                  # 超出20日窗口
+        self.assertEqual(webapp._trail_stop(highs, lows, closes, 101.5, 100)["peak"], 101.5)
+        self.assertEqual(webapp._trail_stop(highs, lows, closes, 130, 100)["peak"], 130)
+
+    def test_missing_history_falls_back_to_today_high_and_floor(self):
+        stop = webapp._trail_stop(None, None, None, 110, 104)
+        self.assertEqual((stop["peak"], stop["x"], stop["level"]), (110, 5.0, "warn"))
+        self.assertIsNone(webapp._trail_stop(None, None, None, 110, None))
+
+    def test_alert_reason_names_the_batch(self):
+        level, reason = webapp._alert_of(1.0, {"dd": -10.0, "x": 9.0, "level": "warn"})
+        self.assertEqual((level, reason), ("warn", "自20日高点回撤10.0%，达第一批减仓线9.0%"))
+        level, reason = webapp._alert_of(-4.0, {"dd": -19.0, "x": 9.0, "level": "danger"})
+        self.assertEqual(level, "danger")
+        self.assertIn("第二批减仓线18.0%", reason)
+        self.assertEqual(webapp._alert_of(1.0, {"dd": -2.0, "x": 9.0, "level": ""}), ("", ""))
+
+
 class RotationTests(unittest.TestCase):
     def prior(self, a, b):
         return [{"main_yi": a}, {"main_yi": b}]

@@ -13,7 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
 from predict_updown import (market_now, quote_current, quote_stamp, require_history, MARKET_TZ,
-                            tencent_kline, tencent_kline_vol, realtime_quotes,
+                            tencent_kline_vol, realtime_quotes,
                             _tencent_kline_bars, S, UA, RemoteDataError)
 from announcement_sample import notice_snapshot
 from radar_forecast import forecast_snapshots
@@ -108,9 +108,15 @@ CATEGORY_OF = {code: cat for cat, codes in CATEGORIES.items() for code in codes}
 # 告警阈值(当日涨跌幅, 单位%)
 ALERT_WARN = -3.0        # 警戒
 ALERT_DANGER = -5.0      # 严重
-# 冲高回落: 从日内高点回撤幅度(%)。7/31 中船特气从+9%砸到-14%, 当日跌幅告警在前半段
-# 完全不响, 但回撤告警在-5%时就会触发, 故单列一类。
-ALERT_DRAWDOWN = -5.0
+# 多日移动止盈: 现价自近 TRAIL_DAYS 个交易日(含今日)最高价的回撤, 与按个股波动定的阈值 X 比较。
+# 7/31 中船特气从+9%砸到-14%, 当日跌幅告警在前半段完全不响, 回撤告警能更早触发。
+# 固定5%对高波动成长股太紧(日波动4~5%, 97%的持仓40日内都会触发, 之后91%又涨回卖价上方),
+# 所以 X = 3×ATR14(占收盘价%), 限制在 [TRAIL_MIN, TRAIL_MAX]; 回撤≥X 第一批减仓, ≥2X 第二批。
+# 回测与取舍见 research_trailing_stop.py。
+TRAIL_DAYS = 20
+TRAIL_ATR_MULT = 3.0
+TRAIL_MIN, TRAIL_MAX = 5.0, 15.0
+TRAIL_ATR_DAYS = 14
 
 _wl_lock = threading.Lock()        # 守护雷达的采样状态和共享缓存
 _wl_trend_cache = {}               # code -> (ts, trend_dict) 日线趋势判断, 10分钟缓存(日线口径变化慢)
@@ -235,13 +241,13 @@ def _refresh_trend(code, day):
     """取上一交易日及之前的日线素材，供后续轮询与实时价格合并。"""
     result = {"closes": [], "avg5_vol": None}
     try:
-        if code == MARKET_INDEX:
-            raw = _tencent_kline_bars(code, n=70, fq="")
-            bars = [(b[0], float(b[2])) for b in raw]
-        else:
-            bars = tencent_kline(code, n=70, fq="qfq")
+        raw = _tencent_kline_bars(code, n=70, fq="" if code == MARKET_INDEX else "qfq")
+        bars = [(b[0], float(b[2])) for b in raw]
         require_history(dict(bars), day)
         result["closes"] = [c for d, c in bars if d < day]
+        # 日线最高/最低价(与 closes 对齐), 供移动止盈估算近期高点与ATR
+        result["highs"] = [float(b[3]) for b in raw if b[0] < day]
+        result["lows"] = [float(b[4]) for b in raw if b[0] < day]
         result["previous_session"] = max(d for d, _ in bars if d < day)
         try:
             # 前5个完整交易日均量(手) —— 用于盘中算同时段量比
@@ -595,11 +601,30 @@ def _shape_state(code, q, main_pct, now_hm):
             "note": ("资金峰值不完整(服务启动较晚)" if snap["first_seen"] > "10:00" else "")}
 
 
-def _alert_of(pct, drawdown):
+def _trail_stop(highs, lows, closes, live_high, price):
+    """多日移动止盈。返回 {peak, dd, x, level}: peak=近20日最高价(含今日盘中高点), dd=现价较其回撤%,
+    x=第一批减仓线%(3×ATR14, 限 5~15%), level: ''|'warn'(dd≤-x)|'danger'(dd≤-2x)。
+    日线(高低价)不可用时退化为只看今日高点、阈值取下限, 保证行情源异常时仍有告警。"""
+    if not price:
+        return None
+    history = list(highs[-(TRAIL_DAYS - 1):]) if highs else []
+    peak = max(history + [live_high or price, price])
+    x = TRAIL_MIN
+    n = TRAIL_ATR_DAYS
+    if highs and lows and closes and len(highs) == len(lows) == len(closes) and len(closes) > n:
+        ranges = [max(highs[k], closes[k - 1]) - min(lows[k], closes[k - 1])
+                  for k in range(len(closes) - n, len(closes))]
+        x = min(TRAIL_MAX, max(TRAIL_MIN, TRAIL_ATR_MULT * math.fsum(ranges) / n / closes[-1] * 100))
+    dd = (price / peak - 1) * 100
+    level = "danger" if dd <= -2 * x else "warn" if dd <= -x else ""
+    return {"peak": round(peak, 3), "dd": round(dd, 2), "x": round(x, 1), "level": level}
+
+
+def _alert_of(pct, trail):
     """告警判定。返回 (level, reason) —— level: ''|'warn'|'danger'。
     两类独立触发, 取更严重的一个:
       当日跌幅   pct <= -3% 警戒, <= -5% 严重
-      冲高回落   自日内高点回撤 <= -5% (即便当日仍为正也告警)
+      移动止盈   自近20日高点回撤达第一批(X)/第二批(2X)减仓线(即便当日仍为正也告警)
     """
     hits = []
     if pct is not None:
@@ -607,9 +632,11 @@ def _alert_of(pct, drawdown):
             hits.append(("danger", f"当日跌{abs(pct):.1f}%"))
         elif pct <= ALERT_WARN:
             hits.append(("warn", f"当日跌{abs(pct):.1f}%"))
-    if drawdown is not None and drawdown <= ALERT_DRAWDOWN:
-        lvl = "danger" if drawdown <= 2 * ALERT_DRAWDOWN else "warn"
-        hits.append((lvl, f"自高点回撤{abs(drawdown):.1f}%"))
+    if trail and trail["level"]:
+        danger = trail["level"] == "danger"
+        line = trail["x"] * (2 if danger else 1)
+        hits.append((trail["level"], f"自{TRAIL_DAYS}日高点回撤{abs(trail['dd']):.1f}%，"
+                                     f"达第{'二' if danger else '一'}批减仓线{line:.1f}%"))
     if not hits:
         return "", ""
     if any(h[0] == "danger" for h in hits):
@@ -727,9 +754,9 @@ def watchlist_run():
             flow_label = "流出"
 
         # 冲高回落: 现价相对日内最高价的回撤(告警只对重点监视对象生效)
-        hi = q.get("high")
         px = q.get("price")
-        drawdown = round((px / hi - 1) * 100, 2) if (hi and px) else None
+        trail = _trail_stop(sn.get("highs"), sn.get("lows"), closes, q.get("high"), px)
+        drawdown = trail["dd"] if trail else None
         shape = _shape_state(code, q, main_pct, now_hm)
         vol = _volume_state(q, trend.get("avg5_vol"), pct, now_hm,
                             trend.get("ext_from_high20_pct"))
@@ -739,7 +766,7 @@ def watchlist_run():
         if turnover is not None and turnover < 0:
             turnover = None
         if code in FOCUS:
-            alert, alert_reason = _alert_of(pct, drawdown)
+            alert, alert_reason = _alert_of(pct, trail)
             # 形态判定为走弱时也升级告警: 它比"当日跌3%"更早(寒武纪10:00破线时
             # 还涨着+3.58%, 当日跌幅告警要到收盘才响)
             if shape["state"].startswith("危险"):
@@ -776,7 +803,7 @@ def watchlist_run():
                           and _is_strong(score, trend.get("label"), pct, main_pct)),
             "is_defensive": code in DEFENSIVE,
             "is_focus": code in FOCUS,
-            "high": q.get("high"), "drawdown": drawdown,
+            "high": q.get("high"), "drawdown": drawdown, "trail": trail,
             "vwap": q.get("vwap"),
             "vol_ratio": vol["ratio"], "vol_label": vol["label"],
             "vol_tier": vol["tier"], "vol_warn": vol["warn"],
@@ -1318,7 +1345,7 @@ function wlAlertBox(d) {
   if (!d.alerts || !d.alerts.length)
     return `<div class="wlfocusbox"><div class="wlfocustitle">
       <span>${d.focus.some(it => !it.quote_current) ? "重点行情不全 · 已覆盖标的无告警" : "✅ 重点监视 · 无告警"}</span>
-      <small>阈值 跌3%警戒 / 跌5%严重 / 自高点回撤5%</small></div></div>`;
+      <small>阈值 跌3%警戒 / 跌5%严重 / 自20日高点回撤达减仓线(3倍ATR, 5~15%)</small></div></div>`;
   const onlyWarn = d.danger_n === 0;
   const rows = d.alerts.map(it => `<div class="wlalertrow ${it.alert}">
       <span class="wlalertname">${it.alert==='danger'?'🔴':'🟡'} ${it.name}
@@ -1338,12 +1365,12 @@ function wlFocusBox(d) {
     const mark = it.alert === 'danger' ? '🔴' : (it.alert === 'warn' ? '🟡' : '·');
     return `<div class="wlfocusrow">
       <span class="nm">${mark} ${it.name}${shapeTag(it)}${it.vol_warn?volTag(it):''}</span>
-      <span class="dd" title="自日内高点回撤">${dd}</span>
+      <span class="dd" title="${it.trail ? `自近20日高点 ${it.trail.peak} 回撤；第一批减仓线 -${it.trail.x}%，第二批 -${(it.trail.x*2).toFixed(1)}%（3倍ATR，限5~15%）` : '行情不足，无法计算'}">${dd}</span>
       <span class="pc ${cls(it.pct)}">${it.pct===null?'—':sgn(it.pct,'%')}</span>
     </div>`;
   }).join('');
   return `<div class="wlfocusbox"><div class="wlfocustitle">
-    <span>🎯 重点监视 ${d.focus_n} 只</span><small>右列=自高点回撤 · 按涨幅升序</small>
+    <span>🎯 重点监视 ${d.focus_n} 只</span><small>右列=自20日高点回撤 · 按涨幅升序</small>
     </div>${rows}</div>`;
 }
 function wlStrongBox(d) {
