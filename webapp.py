@@ -601,23 +601,31 @@ def _shape_state(code, q, main_pct, now_hm):
             "note": ("资金峰值不完整(服务启动较晚)" if snap["first_seen"] > "10:00" else "")}
 
 
-def _trail_stop(highs, lows, closes, live_high, price):
-    """多日移动止盈。返回 {peak, dd, x, level}: peak=近20日最高价(含今日盘中高点), dd=现价较其回撤%,
-    x=第一批减仓线%(3×ATR14, 限 5~15%), level: ''|'warn'(dd≤-x)|'danger'(dd≤-2x)。
-    日线(高低价)不可用时退化为只看今日高点、阈值取下限, 保证行情源异常时仍有告警。"""
+TRAIL_ALIGN_TOL = 0.01      # 日线最后收盘与报价"昨收"允许的相对偏差(除权/过期会超出)
+
+
+def _trail_stop(highs, lows, closes, live_high, price, last_close=None):
+    """多日移动止盈。返回 {peak, dd, x, level, degraded}: peak=近20日最高价(含今日盘中高点),
+    dd=现价较其回撤%, x=第一批减仓线%(3×ATR14, 限 5~15%), level: ''|'warn'(dd≤-x)|'danger'(dd≤-2x)。
+    日线不可用、或最后收盘与报价昨收对不上(除权后未复权/数据过期会把高点算错, 引发假告警或漏告警)时,
+    退化为只看今日高点、阈值取下限, degraded=True, 保证行情源异常时仍有告警且页面能看出已降级。"""
     if not price:
         return None
-    history = list(highs[-(TRAIL_DAYS - 1):]) if highs else []
+    usable = bool(highs and lows and closes and len(highs) == len(lows) == len(closes) > TRAIL_ATR_DAYS)
+    if usable and last_close:
+        usable = abs(closes[-1] / last_close - 1) <= TRAIL_ALIGN_TOL
+    history = list(highs[-(TRAIL_DAYS - 1):]) if usable else []
     peak = max(history + [live_high or price, price])
     x = TRAIL_MIN
-    n = TRAIL_ATR_DAYS
-    if highs and lows and closes and len(highs) == len(lows) == len(closes) and len(closes) > n:
+    if usable:
+        n = TRAIL_ATR_DAYS
         ranges = [max(highs[k], closes[k - 1]) - min(lows[k], closes[k - 1])
                   for k in range(len(closes) - n, len(closes))]
         x = min(TRAIL_MAX, max(TRAIL_MIN, TRAIL_ATR_MULT * math.fsum(ranges) / n / closes[-1] * 100))
     dd = (price / peak - 1) * 100
     level = "danger" if dd <= -2 * x else "warn" if dd <= -x else ""
-    return {"peak": round(peak, 3), "dd": round(dd, 2), "x": round(x, 1), "level": level}
+    return {"peak": round(peak, 3), "dd": round(dd, 2), "x": round(x, 1), "level": level,
+            "degraded": not usable}
 
 
 def _alert_of(pct, trail):
@@ -635,8 +643,9 @@ def _alert_of(pct, trail):
     if trail and trail["level"]:
         danger = trail["level"] == "danger"
         line = trail["x"] * (2 if danger else 1)
+        note = "（日线缺失/未对齐，按今日高点、下限阈值估算）" if trail.get("degraded") else ""
         hits.append((trail["level"], f"自{TRAIL_DAYS}日高点回撤{abs(trail['dd']):.1f}%，"
-                                     f"达第{'二' if danger else '一'}批减仓线{line:.1f}%"))
+                                     f"达第{'二' if danger else '一'}批减仓线{line:.1f}%{note}"))
     if not hits:
         return "", ""
     if any(h[0] == "danger" for h in hits):
@@ -758,7 +767,7 @@ def watchlist_run():
 
         # 冲高回落: 现价相对日内最高价的回撤(告警只对重点监视对象生效)
         px = q.get("price")
-        trail = _trail_stop(sn.get("highs"), sn.get("lows"), closes, q.get("high"), px)
+        trail = _trail_stop(sn.get("highs"), sn.get("lows"), closes, q.get("high"), px, q.get("last_close"))
         drawdown = trail["dd"] if trail else None
         shape = _shape_state(code, q, main_pct, now_hm)
         vol = _volume_state(q, trend.get("avg5_vol"), pct, now_hm,
@@ -896,6 +905,9 @@ def watchlist_run():
             "focus": focus, "focus_n": len(focus),
             "risk": risk,
             "alerts": alerts, "alert_n": len(alerts),
+            # 行情缺失/过期的重点标的: 它们的告警是暂停的, 页面必须明说, 不能让人误以为"无告警=安全"
+            "focus_stale": [it["name"] for it in focus if not it["quote_current"]],
+            "trail_degraded_n": sum(1 for it in focus if it["trail"] and it["trail"]["degraded"]),
             "danger_n": sum(1 for a in alerts if a["alert"] == "danger"),
             "flow_ok": flow_n > 0, "flow_n": flow_n}
 
@@ -1348,10 +1360,15 @@ function wlRiskBox(d) {
   </div>`;
 }
 function wlAlertBox(d) {
+  // 行情缺失/过期的重点标的告警是暂停的: 明说, 不能让"无告警"被误读成安全
+  const stale = (d.focus_stale && d.focus_stale.length)
+    ? `<div class="wlalertrow warn"><span class="wlalertname">⚠️ 行情缺失/过期，告警暂停：${d.focus_stale.join('、')}</span></div>` : '';
+  const degraded = d.trail_degraded_n
+    ? `<div class="wlalertrow warn"><span class="wlalertname">ℹ️ ${d.trail_degraded_n} 只日线缺失/未对齐，止盈线已降级为今日高点+5%估算</span></div>` : '';
   if (!d.alerts || !d.alerts.length)
     return `<div class="wlfocusbox"><div class="wlfocustitle">
-      <span>${d.focus.some(it => !it.quote_current) ? "重点行情不全 · 已覆盖标的无告警" : "✅ 重点监视 · 无告警"}</span>
-      <small>阈值 跌3%警戒 / 跌5%严重 / 自20日高点回撤达减仓线(3倍ATR, 5~15%)</small></div></div>`;
+      <span>${d.focus_stale && d.focus_stale.length ? "重点行情不全 · 已覆盖标的无告警" : "✅ 重点监视 · 无告警"}</span>
+      <small>阈值 跌3%警戒 / 跌5%严重 / 自20日高点回撤达减仓线(3倍ATR, 5~15%)</small></div>${stale}${degraded}</div>`;
   const onlyWarn = d.danger_n === 0;
   const rows = d.alerts.map(it => `<div class="wlalertrow ${it.alert}">
       <span class="wlalertname">${it.alert==='danger'?'🔴':'🟡'} ${it.name}
@@ -1362,7 +1379,7 @@ function wlAlertBox(d) {
     <div class="wlalerttitle">
       <span>⚠️ 告警 ${d.alert_n} 只${d.danger_n?`（严重 ${d.danger_n}）`:''}</span>
       <small>重点监视 ${d.focus_n} 只</small></div>
-    ${rows}</div>`;
+    ${rows}${stale}${degraded}</div>`;
 }
 function wlFocusBox(d) {
   if (!d.focus || !d.focus.length) return '';
@@ -1522,41 +1539,49 @@ const WL_HDR = `<div class="wlhdrrow"><span>评分</span><span>股票</span><spa
 // 告警去重: 同一只票在同一告警级别下只提醒一次, 升级(warn->danger)会再提醒一次,
 // 避免30秒轮询把同一个告警反复弹出来。
 const _wlNotified = {};
+const WL_CLEAR_AFTER = 5 * 60 * 1000;   // 告警解除满5分钟才算"重置", 阈值附近来回波动不会反复响铃
+let _wlAudio = null;
+function wlBeep(danger) {
+  try {  // WebAudio 蜂鸣: 复用同一个 AudioContext(浏览器限制数量, 每次新建几次后就静音)
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) return;
+    if (!_wlAudio) _wlAudio = new Ctx();
+    if (_wlAudio.state === 'suspended') _wlAudio.resume();
+    const o = _wlAudio.createOscillator(), g = _wlAudio.createGain(), t0 = _wlAudio.currentTime;
+    o.type = 'sine';
+    o.frequency.value = danger ? 880 : 620;
+    g.gain.setValueAtTime(0.09, t0);
+    g.gain.exponentialRampToValueAtTime(0.001, t0 + 0.45);
+    o.connect(g); g.connect(_wlAudio.destination);
+    o.start(); o.stop(t0 + 0.45);
+  } catch (_) {}
+}
 function notifyAlerts(d) {
-  const fresh = [];
+  const fresh = [], now = Date.now();
   for (const it of d.focus) {
     if (!it.quote_current) continue;
+    const prev = _wlNotified[it.code];
     if (!it.alert) {
-      delete _wlNotified[it.code];
+      if (prev && !prev.clearedAt) prev.clearedAt = now;
+      if (prev && now - prev.clearedAt >= WL_CLEAR_AFTER) delete _wlNotified[it.code];
       continue;
     }
     const day = it.quote_time.slice(0, 10);
-    const prev = _wlNotified[it.code];
-    if (!prev || prev.day !== day || (prev.level === 'warn' && it.alert === 'danger')) {
-      fresh.push(it);
-    }
-    _wlNotified[it.code] = {day, level: it.alert};
+    if (!prev || prev.day !== day || (prev.level === 'warn' && it.alert === 'danger')) fresh.push(it);
+    _wlNotified[it.code] = {day, level: (prev && prev.day === day && prev.level === 'danger') ? 'danger' : it.alert};
   }
   if (!fresh.length) return;
-  const body = fresh.map(x => `${x.name} ${sgn(x.pct,'%')} (${x.alert_reason})`).join(String.fromCharCode(10));
-  try {
-    if (window.Notification && Notification.permission === 'granted')
-      new Notification(`⚠️ 重点监视告警 ${fresh.length} 只`, {body, tag: 'wl-alert'});
-  } catch (_) {}
-  try {  // 声音提示: WebAudio 蜂鸣, 不依赖外部音频文件(CSP/离线均可用)
-    const Ctx = window.AudioContext || window.webkitAudioContext;
-    if (Ctx) {
-      const ctx = new Ctx(), o = ctx.createOscillator(), g = ctx.createGain();
-      o.type = 'sine';
-      o.frequency.value = fresh.some(x => x.alert === 'danger') ? 880 : 620;
-      g.gain.setValueAtTime(0.09, ctx.currentTime);
-      g.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.45);
-      o.connect(g); g.connect(ctx.destination);
-      o.start(); o.stop(ctx.currentTime + 0.45);
-    }
-  } catch (_) {}
+  for (const x of fresh) {
+    try {
+      if (window.Notification && Notification.permission === 'granted')
+        new Notification(`${x.alert === 'danger' ? '🔴' : '🟡'} ${x.name} ${sgn(x.pct,'%')}`,
+          {body: x.alert_reason, tag: 'wl-alert-' + x.code, requireInteraction: x.alert === 'danger'});
+    } catch (_) {}
+  }
+  wlBeep(fresh.some(x => x.alert === 'danger'));
 }
-let _wlTimer = null, _wlBusy = false;
+let _wlTimer = null, _wlBusy = false, _wlFails = 0;
+const WL_POLL_VISIBLE = 3000, WL_POLL_HIDDEN = 10000;   // 切到别的标签页/最小化时降频但不停: 止损告警不能因为没盯着页面就哑掉
 // 普通监视栏筛选: 全部(重点监视置顶, 其余按分类分组) / 仅重点监视 / 单个分类。选择记在浏览器里。
 // 服务端 items 已按评分降序, 这里只做过滤与分组, 不改组内顺序(重点监视优先用稳定排序)。
 let _wlFilter = 'all';
@@ -1617,7 +1642,8 @@ async function refreshWatchlist() {
     $('wlAlerts').innerHTML = wlAlertBox(d);
     $('wlFocus').innerHTML = wlFocusBox(d);
     // 标签页标题带告警数, 不切窗口也能看见
-    document.title = d.alert_n ? `🔴${d.alert_n} 股票监视系统` : '股票监视系统';
+    _wlFails = 0;
+    document.title = d.alert_n ? `🔴${d.alert_n} 股票监视系统` : (d.focus_stale && d.focus_stale.length ? '⚠️行情不全 股票监视系统' : '股票监视系统');
     notifyAlerts(d);
     $('wlStrong').innerHTML = wlStrongBox(d);
     $('wlSectors').innerHTML = wlSectorsBox(d);
@@ -1628,17 +1654,16 @@ async function refreshWatchlist() {
     renderMarket(true);
     const last = _wlLastData ? ` · 保留上次快照 ${_wlLastData.quote_time}` : '';
     $('wlStatus').textContent = `刷新失败: ${e.message}${last}`;
+    // 连续3次失败(约10秒以上): 标题明示"告警已中断", 别让上次的"无告警"快照被当成现状
+    if (++_wlFails >= 3) document.title = '⛔行情中断 告警暂停';
   } finally { _wlBusy = false; }
 }
 function wlStart() {
   refreshWatchlist();
   if (_wlTimer) clearInterval(_wlTimer);
-  _wlTimer = setInterval(refreshWatchlist, 3000);
+  _wlTimer = setInterval(refreshWatchlist, document.hidden ? WL_POLL_HIDDEN : WL_POLL_VISIBLE);
 }
-document.addEventListener('visibilitychange', () => {
-  if (document.hidden) { if (_wlTimer) clearInterval(_wlTimer); }
-  else wlStart();
-});
+document.addEventListener('visibilitychange', wlStart);
 // 浏览器通知与声音都需要用户手势后才允许, 首次点击页面时申请一次
 document.addEventListener('click', function _once() {
   try { if (window.Notification && Notification.permission === 'default')

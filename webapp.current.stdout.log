@@ -1,3 +1,4 @@
-股票监视系统已启动: http://127.0.0.1:8688 (PID 16084)
+股票监视系统已启动: http://127.0.0.1:8688 (PID 9308)
+[web] GET /api/health HTTP/1.1
 [web] GET /api/watchlist HTTP/1.1
 [web] GET /api/watchlist HTTP/1.1

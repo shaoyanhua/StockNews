@@ -275,5 +275,61 @@ class MarketDataTests(unittest.TestCase):
         self.assertIn("样本不足", result["advice"])
 
 
+class StopAlertEndToEndTests(unittest.TestCase):
+    """止盈止损告警从行情到 watchlist_run 输出的整条链路: 触发、降级、对不齐、行情缺失都要可见。"""
+
+    def run_radar(self, quotes, history, focus):
+        watch = [(code, f"票{code[-1]}", "芯片") for code in quotes] + [("600009", "缺行情", "芯片")]
+        with patch.object(webapp, "WATCHLIST", watch), patch.object(webapp, "FOCUS", focus | {"600009"}),                 patch.object(webapp, "market_now", return_value=NOW),                 patch.object(webapp, "realtime_quotes", return_value=quotes),                 patch.object(webapp, "_trend_snapshots", return_value=history),                 patch.object(webapp, "forecast_snapshots", return_value={}),                 patch.object(webapp, "_em_cached", return_value={}),                 patch.object(webapp, "minute_series", return_value=None),                 patch.object(webapp, "expected_ranges", return_value=None),                 patch.object(webapp, "prior_flows", return_value=None),                 patch.object(webapp, "today_flow_backup", return_value=None),                 patch.object(webapp, "_shape_state", return_value={"state": "观察中", "conds": [], "partial": True}):
+            return webapp.watchlist_run()
+
+    def quote(self, price, high, last_close=100.0):
+        return dict(stamp="20261126102900", qdate="2026-11-26", price=price, pct=round((price / last_close - 1) * 100, 2),
+                    high=high, low=price, last_close=last_close, open=last_close, amount_wan=15, vwap=price,
+                    turnover=None, name="测试")
+
+    def history(self, last_close=100.0):
+        n = 30
+        return {"highs": [105.0] * n, "lows": [95.0] * n, "closes": [100.0] * (n - 1) + [last_close], "avg5_vol": 100}
+
+    def test_multiday_drawdown_alerts_even_when_today_is_green(self):
+        # 20日高点105, ATR约10%: 阈值X=15%(上限); 现价88 -> 回撤-16.2% 触发第一批; 今日+0%以内
+        quotes = {"600001": self.quote(price=100.5, high=101), "600002": self.quote(price=88, high=100.5)}
+        quotes["600002"]["pct"] = 0.3
+        radar = self.run_radar(quotes, {"600001": self.history(), "600002": self.history()}, {"600001", "600002"})
+        by = {it["code"]: it for it in radar["items"]}
+        self.assertEqual(by["600001"]["alert"], "")
+        self.assertEqual(by["600002"]["alert"], "warn")
+        self.assertIn("第一批减仓线", by["600002"]["alert_reason"])
+        self.assertEqual((radar["alert_n"], radar["danger_n"]), (1, 0))
+
+    def test_second_batch_is_danger(self):
+        quotes = {"600001": self.quote(price=70, high=100.5)}
+        quotes["600001"]["pct"] = 0.3
+        radar = self.run_radar(quotes, {"600001": self.history()}, {"600001"})
+        self.assertEqual(radar["items"][0]["alert"], "danger")
+        self.assertEqual(radar["danger_n"], 1)
+
+    def test_stale_focus_quote_is_reported_instead_of_silently_skipped(self):
+        radar = self.run_radar({"600001": self.quote(price=100.5, high=101)}, {"600001": self.history()}, {"600001"})
+        self.assertEqual(radar["focus_stale"], ["缺行情"])
+
+    def test_missing_history_degrades_but_still_alerts_and_is_flagged(self):
+        quotes = {"600001": self.quote(price=94, high=100.5)}
+        quotes["600001"]["pct"] = 0.3
+        radar = self.run_radar(quotes, {}, {"600001"})
+        item = radar["items"][0]
+        self.assertEqual(item["alert"], "warn")              # 今日高点回撤-6.5% ≥ 下限5%
+        self.assertTrue(item["trail"]["degraded"])
+        self.assertIn("日线缺失", item["alert_reason"])
+        self.assertEqual(radar["trail_degraded_n"], 1)
+
+    def test_history_not_aligned_with_quote_last_close_is_not_trusted(self):
+        # 日线最后收盘50, 报价昨收100(例如除权未复权): 不能用105的"高点"算, 否则会漏掉/误报
+        radar = self.run_radar({"600001": self.quote(price=94, high=100.5)}, {"600001": self.history(last_close=50.0)}, {"600001"})
+        self.assertTrue(radar["items"][0]["trail"]["degraded"])
+        self.assertEqual(radar["items"][0]["trail"]["peak"], 100.5)
+
+
 if __name__ == "__main__":
     unittest.main()
