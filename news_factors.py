@@ -140,7 +140,8 @@ def _response(event, hm, prices):
     published = event["published"][11:16]
     if not prices or hm not in MINUTE_SLOT or published < "09:30" or published >= "15:00":
         return {}
-    anchor = MINUTE_SLOT.get(published, 120)
+    time_slot = MINUTE_SLOT.get(published, 120)
+    anchor = time_slot
     if published in MINUTE_SLOT and event["published"][17:19] == "00":
         anchor -= 1
     end = MINUTE_SLOT[hm]
@@ -148,12 +149,12 @@ def _response(event, hm, prices):
     if not start <= anchor < end:
         return {}
     base = prices[anchor-start]
-    result = dict(base=MINUTE_ENDS[anchor], elapsed=end-anchor, now=_pct(prices[-1], base))
+    result = dict(base=MINUTE_ENDS[anchor], elapsed=end-time_slot, now=_pct(prices[-1], base))
     if anchor-start >= 15:
         result["pre15"] = _pct(base, prices[anchor-start-15])
     for n in (5, 15, 30):
-        if anchor+n < end:
-            result[str(n)] = _pct(prices[anchor+n-start], base)
+        if time_slot+n < end or time_slot+n == end == 240:
+            result[str(n)] = _pct(prices[time_slot+n-start], base)
     return result
 
 
@@ -170,7 +171,8 @@ def _factor(it, obs, snap, calendar, events, now):
                    vwap_gap=_pct(it["price"], it["vwap"]), vol_ratio=it["vol_ratio"],
                    drawdown=_pct(it["price"], it["high"]), rotation=it["rotation"],
                    source=it["quote_source"], minute_source=it["minute_source"],
-                   main_pct=it.get("synced_main_pct"), main_yi=it.get("synced_main_yi"),
+                   main_pct=it.get("main_pct"), main_yi=it.get("main_net_yi"),
+                   prior_flow_source=it.get("prior_flow_source"),
                    prior_main_yi=[p.get("main_yi") for p in (it.get("prior") or [])],
                    flow_time=it.get("flow_time"), risk=(it["risk"] or {}).get("level"),
                    signs=[s["name"] for s in (it["risk"] or {}).get("signals", [])])

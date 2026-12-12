@@ -2,6 +2,7 @@
 
 三者都不阻塞报价响应: get() 立即返回已有值, 过期后在线程池里补取。"""
 import math
+import logging
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -22,21 +23,24 @@ class AsyncCache:
     """get(key, token) 立即返回缓存值; 超过 ttl 或 token 变化(如换日)时后台补取。
     补取失败保留旧值(token 未变时), 并在 retry 秒后再试。"""
 
-    def __init__(self, fetch, ttl, retry=60, workers=3):
+    def __init__(self, fetch, ttl, retry=60, workers=3, max_age=None):
         self._fetch, self._ttl, self._retry = fetch, ttl, retry
+        self._max_age = max_age
         self._pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="stocknews-feed")
         self._lock = threading.Lock()
         self._data = {}
         self._pending = set()
+        self._retry_at = {}
 
     def get(self, key, token=None):
         now = time.monotonic()
         with self._lock:
             stamp, value, cached_token = self._data.get(key, (-math.inf, None, None))
-            if cached_token != token:
+            if cached_token != token or (self._max_age is not None and now-stamp >= self._max_age):
                 value = None
             ttl = self._ttl() if callable(self._ttl) else self._ttl
-            if key not in self._pending and (now - stamp >= ttl or cached_token != token):
+            ready = cached_token != token or now >= self._retry_at.get(key, stamp + ttl)
+            if key not in self._pending and ready:
                 self._pending.add(key)
                 self._pool.submit(self._run, key, token)
             return value
@@ -44,16 +48,21 @@ class AsyncCache:
     def _run(self, key, token):
         try:
             value = self._fetch(key)
-        except (requests.RequestException, ValueError, KeyError, TypeError, IndexError):
+        except NETWORK_ERRORS:
+            value = None
+        except Exception:
+            # 线程池没有调用方读取 Future，意外的解析错误也必须释放 pending 并留下记录。
+            logging.exception("异步数据刷新失败 %s", key)
             value = None
         with self._lock:
             self._pending.discard(key)
-            _, old, old_token = self._data.get(key, (-math.inf, None, None))
+            stamp, old, old_token = self._data.get(key, (-math.inf, None, None))
             if value is not None:
+                self._retry_at.pop(key, None)
                 self._data[key] = (time.monotonic(), value, token)
             else:
-                self._data[key] = (time.monotonic() - (self._ttl() if callable(self._ttl) else self._ttl) + self._retry,
-                                   old if old_token == token else None, token)
+                self._retry_at[key] = time.monotonic() + self._retry
+                self._data[key] = (stamp, old, token) if old_token == token else (-math.inf, None, token)
 
 
 def _throttled(fetch, gap, cooldown):
@@ -78,7 +87,7 @@ def _throttled(fetch, gap, cooldown):
 
 # 每类数据都有备选来源: 主源失败(限流/断连)时按顺序试下一个, 返回值带 "source" 供页面标注。
 # 主源各自限速并带冷却, 备选源同样; 全部失败才显示"—"。
-NETWORK_ERRORS = (requests.RequestException, ValueError, KeyError, TypeError, IndexError)
+NETWORK_ERRORS = (requests.RequestException, ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError)
 
 
 def _first_available(sources, key, what):
@@ -265,9 +274,12 @@ def range_table(rows, day):
         samples = ([], [], [])
         for closes in prior:
             for j in range(max(0, i - RANGE_SPAN), min(DAY_BARS - 1, i + RANGE_SPAN + 1)):
-                for out, end in zip(samples, (j + 1, min(j + 3, DAY_BARS - 1), DAY_BARS - 1)):
-                    out.append(abs(closes[end] / closes[j] - 1) * 100)
-        table.append(tuple(round(_quantile(s, RANGE_QUANTILE), 2) for s in samples))
+                for out, end in zip(samples, (j + 1, j + 3, DAY_BARS - 1)):
+                    if end < DAY_BARS:
+                        out.append(abs(closes[end] / closes[j] - 1) * 100)
+        if i + 3 >= DAY_BARS:
+            samples[1].clear()
+        table.append(tuple(round(_quantile(s, RANGE_QUANTILE), 2) if s else None for s in samples))
     return table
 
 
@@ -294,7 +306,12 @@ def expected_ranges(code, day, hm):
     if i == DAY_BARS - 1:
         return {}
     table = _ranges.get((code, day))
-    return dict(zip(("h5", "h15", "hc"), table[0][i])) if table else None
+    if not table:
+        return None
+    result = dict(zip(("h5", "h15", "hc"), table[0][i]))
+    if i + 3 >= DAY_BARS:
+        result.pop("h15")
+    return result
 
 
 def downside_context(code, day, hm, snap):
@@ -305,7 +322,7 @@ def downside_context(code, day, hm, snap):
     if not data:
         return {}
     _, model, scale, replay, dates = data
-    result = {"sigma": scale[i], "replay": replay, "dates": dates}
+    result = {"sigma": scale[i], "replay": replay, "dates": dates, "remaining": (DAY_BARS - 1 - i)*5}
     if snap and snap["end"] == day + " " + FIVE_MIN_ENDS[i]:
         probabilities = predict(model, i, snap.get("closes", []))
         if probabilities:
@@ -477,7 +494,11 @@ _FLOW_SOURCES = (("东财", _throttled(fetch_daily_flow, FLOW_GAP, FLOW_COOLDOWN
 def _flow_history(code):
     for source, fetch in _FLOW_SOURCES:
         try:
-            return {"source": source, "rows": fetch(code)}
+            rows = fetch(code)
+            dates = [r["date"] for r in rows]
+            if len(rows) < 2 or dates != sorted(set(dates)) or any(not math.isfinite(r["main_yi"]) for r in rows):
+                continue
+            return {"source": source, "rows": rows}
         except NETWORK_ERRORS:
             continue
     raise ValueError("资金流所有来源均不可用")
@@ -485,17 +506,19 @@ def _flow_history(code):
 
 _prior = AsyncCache(_flow_history, ttl=1800, retry=180, workers=1)
 _today_flow = AsyncCache(lambda code: fetch_daily_flow_sina(code, 1)[-1],
-                         ttl=90, retry=60, workers=1)
+                         ttl=90, retry=60, workers=1, max_age=180)
 
 
-def prior_flows(code, day):
+def prior_flows(code, day, expected_dates=None):
     """day 之前最近两个交易日的主力净流入: {"main": [旧, 新](亿), "source": "东财"|"新浪"}；不足两天返回 None。"""
     cached = _prior.get(code, token=day)
     rows = [r for r in (cached or {}).get("rows", []) if r["date"] < day][-2:]
+    if expected_dates is not None and [r["date"] for r in rows] != list(expected_dates):
+        return None
     return {"main": [r["main_yi"] for r in rows], "source": cached["source"]} if len(rows) == 2 else None
 
 
 def today_flow_backup(code, day):
     """东财当日资金流不可达时的新浪备选(新浪口径): {"main_yi","main_pct"}；非当日数据不给。"""
-    row = _today_flow.get(code)
-    return row if row and row["date"] == day else None
+    row = _today_flow.get(code, token=day)
+    return row if row and row["date"] == day and all(math.isfinite(row[k]) for k in ("main_yi", "main_pct")) else None

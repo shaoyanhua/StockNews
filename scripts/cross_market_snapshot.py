@@ -2,6 +2,7 @@
 
 import json
 import math
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
@@ -13,12 +14,27 @@ BEIJING = timezone(timedelta(hours=8))
 HEADERS = {"User-Agent": "Mozilla/5.0 (StockNews market snapshot)"}
 US = ("NQ=F", "ES=F", "^IXIC", "^SOX", "SOXX", "LITE", "COHR", "MRVL", "AVGO", "NVDA")
 KOREA = {"KOSPI": "index", "KOSDAQ": "index", "005930": "stock", "000660": "stock"}
-QUOTE_ERRORS = (requests.RequestException, ValueError, KeyError, IndexError, TypeError, OverflowError)
+QUOTE_ERRORS = (requests.RequestException, ValueError, KeyError, IndexError, TypeError, OverflowError, AttributeError)
+
+
+def request_quote(url, **kwargs):
+    """Retry one transient read failure. Leave rate limits and invalid data visible."""
+    for attempt in range(2):
+        try:
+            response = requests.get(url, timeout=(3, 5), **kwargs)
+            response.raise_for_status()
+            return response
+        except requests.HTTPError as exc:
+            if attempt or exc.response is None or exc.response.status_code not in (502, 503, 504):
+                raise
+        except (requests.ConnectionError, requests.Timeout):
+            if attempt:
+                raise
+        time.sleep(.4)
 
 
 def get_json(url, **params):
-    response = requests.get(url, params=params, headers=HEADERS, timeout=(3, 5))
-    response.raise_for_status()
+    response = request_quote(url, params=params, headers=HEADERS)
     return response.json()
 
 
@@ -122,8 +138,7 @@ def futures_cross_check():
     headers = {**HEADERS, "Referer": "https://finance.sina.com.cn/"}
     symbols = {"hf_NQ": "NQ=F", "hf_ES": "ES=F"}
     try:
-        response = requests.get(url, headers=headers, timeout=(3, 5))
-        response.raise_for_status()
+        response = request_quote(url, headers=headers)
         lines = response.content.decode("gb18030").splitlines()
     except QUOTE_ERRORS as error:
         return [{"symbol": sym, "source": url, "unavailable": str(error)} for sym in symbols.values()]

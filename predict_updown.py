@@ -82,6 +82,22 @@ def quote_current(stamp, now):
     return stamp >= now.replace(hour=hour, minute=minute, second=0, microsecond=0) - timedelta(minutes=3)
 
 
+def monitor_current(stamp, now):
+    """收盘需要最终快照；日内信号只接受同日、90 秒内且不超前的行情。"""
+    if not stamp or stamp.date() != now.date() or stamp > now:
+        return False
+    wall, hm = now.strftime("%H:%M"), stamp.strftime("%H:%M")
+    if hm < "09:30":
+        return False
+    if wall >= "15:00":
+        return hm >= "15:00"
+    if "11:30" <= wall < "13:00":
+        return hm >= "11:30"
+    if wall >= "13:00" and hm < "13:00":
+        return False
+    return (now - stamp).total_seconds() <= 90
+
+
 def live_trade_date(q):
     now = market_now()
     if not q or not quote_current(quote_stamp(q.get("stamp")), now):
@@ -313,9 +329,9 @@ def tencent_realtime(codes, attempts=3, timeout=15):
             stamp = quote_stamp(v[30])
             if not stamp or key not in batch or v[2] != key[2:]:
                 continue
-            def num(i, missing=0.0):
+            def num(i, missing=0.0, fields=v):
                 try:
-                    value = float(v[i])
+                    value = float(fields[i])
                     return value if math.isfinite(value) else missing
                 except (ValueError, IndexError):
                     return missing
@@ -342,7 +358,9 @@ def tencent_realtime(codes, attempts=3, timeout=15):
             amount_yuan = amount_wan * 10000
             lo_p, hi_p = num(34), num(33)
             vwap = None
-            if vol_raw and amount_yuan:
+            if lo_p and hi_p and not lo_p <= required[0] <= hi_p:
+                continue
+            if vol_raw > 0 and amount_yuan > 0 and key != "sh000300":
                 cand_shou = amount_yuan / (vol_raw * 100)   # 按「手」
                 cand_gu = amount_yuan / vol_raw             # 按「股」
                 if lo_p and hi_p and lo_p <= hi_p:
@@ -351,10 +369,7 @@ def tencent_realtime(codes, attempts=3, timeout=15):
                         if lo_p - pad <= c <= hi_p + pad:
                             vwap = c
                             break
-                if vwap is None:   # 区间不可用时回退: 取与现价同数量级的
-                    cur_p = num(3)
-                    vwap = min((cand_shou, cand_gu),
-                               key=lambda c: abs(c - cur_p)) if cur_p else cand_shou
+                # 区间不符或单位无法确认时，暂停均价相关信号。
             turnover = num(38, None)
             out[batch[key]] = {
                 "stamp": v[30], "qdate": stamp.date().isoformat(), "source": "腾讯",
@@ -386,8 +401,8 @@ def sina_quotes(codes):
                     or min(op, prev, px, low) <= 0 or not low <= px <= high or min(shares, yuan) < 0):
                 continue
             # 新浪五档挂单量为股；统一为手后再交给页面。
-            def book(start):
-                return [{"price": float(v[i + 1]), "volume": float(v[i]) / 100}
+            def book(start, fields=v):
+                return [{"price": float(fields[i + 1]), "volume": float(fields[i]) / 100}
                         for i in range(start, start + 10, 2)]
             bids, asks = book(10), book(20)
             if any(not math.isfinite(x) or x < 0 for level in bids + asks for x in level.values()):
@@ -397,40 +412,56 @@ def sina_quotes(codes):
         bid_vol = sum(level["volume"] for level in bids)
         ask_vol = sum(level["volume"] for level in asks)
         total = bid_vol + ask_vol
+        # 新浪沪深300实时量已经是手，与腾讯和归一化日线一致。指数点位不适用个股 VWAP。
+        index = code == "sh000300"
+        vwap = yuan / shares if shares and not index else None
+        if vwap is not None and not low*.999 <= vwap <= high*1.001:
+            vwap = None
         quotes[code] = {
             "source": "新浪", "stamp": stamp.strftime("%Y%m%d%H%M%S"), "qdate": v[30],
             "name": v[0], "price": px, "last_close": prev, "open": op,
             "pct": round((px / prev - 1) * 100, 2), "high": high, "low": low,
-            "vol": shares if code.startswith("688") else shares / 100,
-            "amount_wan": yuan / 10000, "vwap": yuan / shares if shares else None,
+            "vol": shares if index or code.startswith("688") else shares / 100,
+            "amount_wan": yuan / 10000, "vwap": vwap,
             "turnover": None, "bids": bids, "asks": asks,
             "depth_imbalance": (bid_vol - ask_vol) / total * 100 if total else None,
         }
     return quotes
 
 
-def realtime_quotes(codes):
-    """每批保留腾讯有效行，仅向新浪补查缺失、过期或时间异常的标的。"""
-    quotes = {}
-    for i in range(0, len(codes), 50):
-        batch = codes[i:i + 50]
+def _quote_batch(batch):
+    try:
+        primary = tencent_realtime(batch, attempts=1, timeout=(2, 3))
+    except requests.RequestException:
+        primary = {}
+    now = market_now()
+    latest = now.strftime("%Y%m%d%H%M%S")
+    quotes = {c: q for c, q in primary.items() if q["stamp"] <= latest}
+    missing = [c for c in batch if not monitor_current(quote_stamp(quotes.get(c, {}).get("stamp")), now)
+               or quotes[c].get("vol") == 0]
+    if missing:
         try:
-            primary = tencent_realtime(batch, attempts=1, timeout=(2, 3))
-        except requests.RequestException:
-            primary = {}
-        now = market_now()
-        latest = (now + timedelta(minutes=1)).strftime("%Y%m%d%H%M%S")
-        quotes.update({c: q for c, q in primary.items() if q["stamp"] <= latest})
-        missing = [c for c in batch if not quote_current(quote_stamp(quotes.get(c, {}).get("stamp")), now)]
-        if not missing:
-            continue
-        try:
-            for c, q in sina_quotes(missing).items():
-                if quotes.get(c, {}).get("stamp", "") < q["stamp"] <= latest:
+            backup = sina_quotes(missing)
+            latest = market_now().strftime("%Y%m%d%H%M%S")
+            for c, q in backup.items():
+                old = quotes.get(c, {})
+                if q["stamp"] > latest:
+                    continue
+                if (old.get("stamp", "") < q["stamp"] or
+                        (old.get("vol") == 0 and q.get("vol") and monitor_current(quote_stamp(q["stamp"]), now))):
                     quotes[c] = q
         except requests.RequestException:
             pass
     return quotes
+
+
+def realtime_quotes(codes):
+    """分批并发，避免后批超时拖累前批。只对缺失或不可用行换源。"""
+    if len(codes) <= 50:
+        return _quote_batch(codes) if codes else {}
+    batches = [codes[i:i+50] for i in range(0, len(codes), 50)]
+    with ThreadPoolExecutor(max_workers=3, thread_name_prefix="live-quotes") as pool:
+        return {c: q for part in pool.map(_quote_batch, batches) for c, q in part.items()}
 
 
 def tencent_kline_vol(code, n=90):

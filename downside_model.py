@@ -127,8 +127,8 @@ def train(days, replay=None):
                         loss = (d, (candidate["prob"]-down)**2, (candidate["reference"]-down)**2)
                         if i % step == d % step:
                             holdout.append(loss)
-                        if d >= len(days)-8 and passed["prob"] is not None:
-                            published.append(loss)
+                            if d >= len(days)-8 and passed["prob"] is not None:
+                                published.append(loss)
                 batch.append((session, key, down, i))
             for session, key, down, i in batch:
                 base, group = counts[session], counts[key]

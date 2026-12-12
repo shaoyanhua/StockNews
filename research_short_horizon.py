@@ -12,7 +12,8 @@ import math
 import os
 import sys
 from collections import defaultdict
-from datetime import datetime
+from time import time
+from live_feeds import FIVE_MIN_ENDS
 
 from predict_updown import S, UA, quote_symbol
 from webapp import WATCHLIST
@@ -23,7 +24,7 @@ DEFENSIVE_SKIP = set()
 
 def fetch(code, n=1800):
     path = CACHE.format(code)
-    if os.path.exists(path) and os.path.getmtime(path) > datetime.now().timestamp() - 6 * 3600:
+    if os.path.exists(path) and os.path.getmtime(path) > time() - 6 * 3600:
         return json.load(open(path, encoding="utf-8"))
     r = S.get("https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData",
               params={"symbol": quote_symbol(code), "scale": 5, "ma": "no", "datalen": n},
@@ -41,7 +42,9 @@ def sessions_of(rows):
         out[day].append((hm, float(r["open"]), float(r["high"]), float(r["low"]),
                          float(r["close"]), float(r["volume"]), float(r["amount"])))
     # 只保留完整的48根交易日
-    return {d: b for d, b in out.items() if len(b) == 48}
+    return {d: bars for d, bars in out.items() if tuple(b[0] for b in bars) == FIVE_MIN_ENDS
+            and all(all(math.isfinite(x) and x > 0 for x in b[1:])
+                    and b[3] <= min(b[1], b[4]) <= max(b[1], b[4]) <= b[2] for b in bars)}
 
 
 def build_samples(code, sess):
@@ -158,9 +161,11 @@ def coverage():
             for i in range(47):
                 band = table[i]
                 actual = (abs(closes[i + 1] / closes[i] - 1) * 100,
-                          abs(closes[min(i + 3, 47)] / closes[i] - 1) * 100,
+                          abs(closes[i + 3] / closes[i] - 1) * 100 if i+3 < 48 else None,
                           abs(closes[47] / closes[i] - 1) * 100)
                 for k in range(3):
+                    if actual[k] is None or band[k] is None:
+                        continue
                     hit[k][0] += actual[k] <= band[k]
                     hit[k][1] += 1
     for k, tag in enumerate(("5分钟", "15分钟", "至收盘")):

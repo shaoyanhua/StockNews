@@ -155,7 +155,7 @@ def plunge_report(days, pool, signals):
                 continue
             start = max(k for k in range(i-3, i) if prices[k] == high)
             for rule in timeline[i]:
-                def first_hit(d):
+                def first_hit(d, i=i, code=code, rule=rule):
                     return next((k for k in range(i-3, i) if signals[code, d][k][rule]), None)
                 first = first_hit(day)
                 ref = mean(first_hit(d) is not None for d in days if d != day)
@@ -208,7 +208,7 @@ def replay_minutes(pool, date):
                 j = bar_index(b["day"][11:16])
                 if i % 5 == 4:
                     for m, item in predict(model, j, closes[j-3:j+1]).items():
-                        if item["prob"] is not None:
+                        if item["prob"] is not None and j % (int(m)//5) == len(history) % (int(m)//5):
                             actual = int(closes[j+int(m)//5] < closes[j])
                             scores[m].append(((item["prob"]-actual)**2, (item["reference"]-actual)**2))
                 if i+15 >= len(prices):

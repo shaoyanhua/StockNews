@@ -15,7 +15,7 @@ from statistics import median
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
-from predict_updown import (market_now, quote_current, quote_stamp, require_history, MARKET_TZ,
+from predict_updown import (market_now, monitor_current, quote_stamp, require_history, MARKET_TZ,
                             CACHE, INDUSTRY_HISTORY, tdx_connect, _current_industry,
                             tencent_kline_vol, realtime_quotes,
                             _tencent_kline_bars, S, UA, RemoteDataError)
@@ -163,9 +163,9 @@ def _em_batch_quote(codes):
         if not code or not row.get("f124"):
             continue
 
-        def g(k):
+        def g(k, fields=row):
             try:
-                v = float(row[k])
+                v = float(fields[k])
                 return v if math.isfinite(v) else None
             except (KeyError, TypeError, ValueError):
                 return None
@@ -286,6 +286,12 @@ def _refresh_trend(code, day):
     finally:
         with _wl_lock:
             previous = _wl_trend_cache.get(code)
+            if previous and previous[2] == day and previous[1].get("closes"):
+                # 前序完整交易日不会因本轮网络故障而改变。保留同一天已验证的历史。
+                if not result["closes"]:
+                    result = previous[1]
+                elif result["avg5_vol"] is None:
+                    result["avg5_vol"] = previous[1].get("avg5_vol")
             if not previous or previous[2] <= day:
                 _wl_trend_cache[code] = (time.time(), result, day)
             _wl_pending.discard((day, code))
@@ -791,10 +797,7 @@ def _rotation_tag(prior, pct, main_pct):
 
 
 def _monitor_quote_current(stamp, now):
-    if not quote_current(stamp, now):
-        return False
-    hm = stamp.strftime("%H:%M")
-    return hm >= ("15:00" if now.hour >= 15 else "09:30") and now.strftime("%H:%M") >= "09:30"
+    return monitor_current(stamp, now)
 
 
 def _trading_stamp(stamp):
@@ -834,12 +837,13 @@ def watchlist_run():
     codes = [c for c, _, _ in WATCHLIST]
     try:
         rt = realtime_quotes([MARKET_INDEX, *codes])
-    except Exception:
+    except (OSError, ValueError, RemoteDataError):
         rt = {}
     if not rt:
         raise RemoteDataError("腾讯及新浪均未返回观察池有效行情")
     now = market_now()
-    current = {c: q for c, q in rt.items() if _monitor_quote_current(quote_stamp(q["stamp"]), now)}
+    current = {c: q for c, q in rt.items() if _monitor_quote_current(quote_stamp(q.get("stamp")), now)
+               and (q.get("vol", 1) or 0) > 0}
     lone_strengths = _lone_strengths(current)
     flow_quotes = _em_cached(codes)
 
@@ -848,7 +852,8 @@ def watchlist_run():
     market = _market_assessment(current.pop(MARKET_INDEX, {}), snaps.get(MARKET_INDEX, {}), today)
     trading = {c: q for c, q in current.items() if (q.get("vol") or 0) > 0}
     forecasts = forecast_snapshots(trading, now)
-    flows = {c: f for c, f in flow_quotes.items() if c in current and _monitor_quote_current(f["stamp"], now)}
+    flows = {c: f for c, f in flow_quotes.items() if c in current and _monitor_quote_current(f.get("stamp"), now)
+             and abs((_trading_stamp(f["stamp"]) - _trading_stamp(quote_stamp(current[c]["stamp"]))).total_seconds()) <= 60}
     observations, sources = {}, {}
     for code, q in trading.items():
         stamp = _trading_stamp(quote_stamp(q["stamp"]))
@@ -875,8 +880,7 @@ def watchlist_run():
         mom = _momentum(changes_from_tail(prices))
         ranges = expected_ranges(code, today, now_hm) if code in observations else None
         context = downside_context(code, today, now_hm, peak) if code in observations else {}
-        synced = f and abs((_trading_stamp(f["stamp"])-trading_stamp).total_seconds()) <= 60
-        risk = _downside.assess(code, today, trading_stamp, prices, q.get("vwap"), f if synced else {},
+        risk = _downside.assess(code, today, trading_stamp, prices, q.get("vwap"), f,
                                 lone_strengths.get(code), peers.get(code, {}), peak, context) if prices else None
         divergence = risk["peak"] if risk else (peak or {}).get("confirmed")
         if not risk and divergence and ("RSI" not in divergence["factors"] and len(divergence["factors"]) < 2
@@ -884,10 +888,19 @@ def watchlist_run():
             divergence = None
         sn = snaps.get(code) or {}
         closes = sn.get("closes") or []
-        prior_flow = prior_flows(code, today) if code in trading else None
-        prior = _prior_days(closes, prior_flow["main"] if prior_flow else None) if q else None
+        dates = sn.get("dates", [])[-3:]
+        calendar = snaps.get(MARKET_INDEX, {}).get("dates", [])[-3:]
+        aligned = len(dates) == 3 and (not calendar or dates == calendar)
+        prior_flow = prior_flows(code, today, dates[-2:]) if code in trading and aligned else None
+        prior = _prior_days(closes, prior_flow["main"] if prior_flow else None) if q and aligned else None
         # 东财当日资金流缺失时的新浪备选(口径不同: 只展示, 不进评分/形态/强势判定)
         alt_flow = today_flow_backup(code, today) if code in trading and main_pct is None else None
+        rotation_flow = None
+        if prior_flow:
+            if prior_flow["source"] == "东财":
+                rotation_flow = main_pct
+            elif prior_flow["source"] == "新浪" and alt_flow:
+                rotation_flow = alt_flow["main_pct"]
         live_px = q.get("price")
         # 与盘中回测同口径: D-1序列 + 当前实时价。
         # 仅当行情确属今天才拼接: 盘前/休市日腾讯返回的"现价"就是昨收, 拼上去会让昨天
@@ -953,15 +966,12 @@ def watchlist_run():
             "volume_lots": vol["lots"], "ma": trend["ma"], "ma_alignment": trend["alignment"],
             "tape_reading": _tape_reading(vol, turnover, trend, pct),
             "forecast": forecasts.get(code, {"label": "观望", "reason": "缺少当日有效报价"}),
-            "ranges": ranges, "prior": prior, "rotation": _rotation_tag(prior, pct, main_pct if main_pct is not None
-                                                          else alt_flow and alt_flow["main_pct"]),
+            "ranges": ranges, "prior": prior, "rotation": _rotation_tag(prior, pct, rotation_flow),
             "prior_flow_source": prior_flow["source"] if prior_flow else None,
             "alt_flow": alt_flow, "minute_source": sources.get(code),
             "mcap_yi": f.get("mcap_yi"),
             "main_net_yi": f.get("main_net_yi"), "main_pct": main_pct,
-            "synced_main_pct": main_pct if synced else None,
-            "synced_main_yi": f.get("main_net_yi") if synced else None,
-            "flow_time": f["stamp"].isoformat(timespec="seconds") if synced else None,
+            "flow_time": f["stamp"].isoformat(timespec="seconds") if f else None,
             "super_net_yi": f.get("super_net_yi"),
             "flow_label": flow_label,
             "main_inflow": bool(main_pct is not None and main_pct > 0),
@@ -1058,15 +1068,17 @@ def watchlist_run():
     alerts = [it for it in focus if it["alert"]]
     alerts.sort(key=lambda x: (x["alert"] != "danger",
                                 x["pct"] if x["pct"] is not None else 0))
-    quote_time = max((it["quote_time"] for it in items if it["quote_time"]), default=None)
+    covered_times = [it["quote_time"] for it in items if it["quote_current"]]
+    quote_time = max(covered_times, default=None) or max((it["quote_time"] for it in items if it["quote_time"]), default=None)
     latest_day = quote_time[:10] if quote_time else None
     completed_day = latest_day
     if latest_day == today and now.hour < 15:
         completed_day = next((sn["previous_session"] for sn in snaps.values() if sn.get("previous_session")), None)
     flow_n = sum(it["main_pct"] is not None for it in items)
     return {"time": market_now().strftime("%H:%M:%S"),
-            "quote_time": quote_time, "completed_day": completed_day,
-            "live_session": bool(current) and "09:30" <= now.strftime("%H:%M") < "15:00",
+            "quote_time": quote_time, "oldest_current": min(covered_times, default=None), "completed_day": completed_day,
+            "live_session": bool(trading) and ("09:30" <= now.strftime("%H:%M") < "11:30"
+                                              or "13:00" <= now.strftime("%H:%M") < "15:00"),
             "current_n": len(current), "trend_n": sum(it["trend_label"] != "数据不足" for it in items),
             "items": items, "sectors": sector_list, "market": market,
             "categories": list(CATEGORIES),
@@ -1306,6 +1318,10 @@ button:hover { opacity:.9; } button:disabled { opacity:.5; cursor:wait; }
 .noticebox summary,.marketpanel summary { cursor:pointer; }
 .noticebox a { color:var(--accent); }
 .wlpanel { container:radar / inline-size; }
+.wlpanel.interrupted :is(#wlList,#wlFilter,#wlListHead) { opacity:.56; }
+.feedgap { background:#fff1e4; color:#922c18; border:1px solid #c2754f; border-radius:6px;
+  margin:.45rem 0; padding:.48rem .65rem; font-size:.83rem; font-weight:700; }
+.feedgap[hidden] { display:none; }
 .wlfacts { display:flex; flex-wrap:wrap; align-items:flex-start;
   gap:.3rem 1.6rem; margin:.4rem 0; padding:.35rem 0; border-block:1px solid var(--line); font-size:.77rem; }
 .wlfacts > div { flex:0 1 auto; min-width:0; }
@@ -1351,6 +1367,7 @@ button:hover { opacity:.9; } button:disabled { opacity:.5; cursor:wait; }
     <details id="noticeDetails" hidden><summary>查看命中标题</summary><ul id="noticeHits"></ul></details></div>
 </section>
 <main class="wlpanel">
+    <div id="feedGap" class="feedgap" role="status" hidden></div>
     <details class="newsFactors" id="newsPanel"><summary id="newsHeadline">科技链情绪 · 因子采样中</summary>
       <div id="newsDetail"></div></details>
     <div class="wlhead">
@@ -1784,7 +1801,7 @@ function horizonHtml(fc, ranges, ctx={}) {
   return HORIZONS.map(([key, name]) => {
     const r = ranges?.[key];
     const p = ctx.probabilities?.[key.slice(1)];
-    if (key !== 'hc' && ctx.probabilities && !p) return '';
+    if (key !== 'hc' && ((ctx.probabilities && !p) || Number(key.slice(1)) > ctx.remaining)) return '';
     const [word, c] = key === 'hc' ? side : p?.prob != null ?
       [`下跌概率 ${Math.round(p.prob*100)}%`,p.prob>=.6?'neg':''] : ['方向不明',''];
     const tip = (p ? `相对 ${ctx.asof} 的 ${ctx.anchor} 元，期末收低的估计概率。${p.pool_reason||p.reason}。` : '')
@@ -1855,7 +1872,7 @@ function wlRow(it, sector, showCat) {
     ${riskLine(it)}
     <div class="wlfacts">
       <div class="wlforecast">
-        <div class="horizons" title="${fc.reason || ''}">${horizonHtml(fc, it.ranges, it.downside)}</div>
+        <div class="horizons" title="${fc.reason || ''}">${it.quote_current ? horizonHtml(fc, it.ranges, it.downside) : '无当日有效报价'}</div>
         ${fc.review ? observed : sureLine}</div>
       <div title="累计换手率达到5%标记为高换手。量比按前五个交易日均量和已交易分钟数折算。">
         <b>${it.tape_reading}</b><small>成交量 ${volume}　换手率 ${turnover}</small></div>
@@ -1870,7 +1887,7 @@ function wlRow(it, sector, showCat) {
       ${riskEvidence(it)}
       <div class="forecastEvidence"><b>走势判断口径</b> · 下跌概率以最后完整5分钟线的收盘价为起点，估算指定周期末收低的概率。
         样本不足或未通过验证时不报概率。± 为历史绝对波动的80%分位。至收盘采用25个同股同刻相似日投票，通过逐日验证才显示方向。
-        “今日大概率收阳/阴”：现价距今开的幅度相对剩余时间的典型波动，收盘仍在今开同侧的概率≥90%才显示（回放命中约96%）。
+        “今日大概率收阳/阴”比较截时价和今开，估算收盘仍在今开同侧的概率。达到 90% 才显示，不能据此判断今后涨跌。
         ${candleWhy}${fc.cutoff_price != null ? `开盘 ${fc.open_price.toFixed(digits)}，截时 ${fc.cutoff_price.toFixed(digits)}。` : ''}</div>
       <div class="condlist">${(it.conds||[]).map(condRow).join('')}</div>
       ${shapeHtml?`<div class="condlist">${shapeHtml}</div>`:''}</details>
@@ -1927,7 +1944,7 @@ function notifyAlerts(d) {
   }
   wlBeep(fresh.some(x => x.alert === 'danger'));
 }
-let _wlTimer = null, _wlBusy = false, _wlFails = 0;
+let _wlTimer = null, _wlBusy = false;
 const WL_POLL_VISIBLE = 3000, WL_POLL_HIDDEN = 10000;   // 切到别的标签页/最小化时降频但不停: 止损告警不能因为没盯着页面就哑掉
 // 普通监视栏筛选: 全部(重点监视置顶, 其余按分类分组) / 仅重点监视 / 单个分类。选择记在浏览器里。
 // 服务端 items 已按评分降序, 这里只做过滤与分组, 不改组内顺序(重点监视优先用稳定排序)。
@@ -1982,24 +1999,35 @@ function wlRenderList(d) {
   }
   $('wlList').innerHTML = WL_HDR + html;
 }
+function feedStatus(d) {
+  const missing = d?.focus.filter(x=>x.quote_current && x.chg_5m==null).map(x=>x.name) || [];
+  const gap = $('feedGap');
+  document.querySelector('.wlpanel').classList.toggle('interrupted', !d);
+  gap.textContent = !d ? '行情连接中断 · 实时告警暂停，列表为上次快照' :
+    !d.current_n ? '暂无当日有效行情 · 历史报价仅供查阅，实时告警暂停' :
+    !d.live_session ? '非连续交易时段 · 当前显示最近快照，实时告警暂停' :
+    missing.length ? '重点分时尚未连续覆盖 5 分钟，部分信号暂停 · '+missing.join('、') : '';
+  gap.hidden = !gap.textContent;
+}
 async function refreshWatchlist() {
   syncMarketDay();
   refreshNotices();
   if (_wlBusy) return;   // 3秒轮询下, 上一次未返回就跳过, 避免请求堆积
   _wlBusy = true;
   try {
-    const d = await apiJson('/api/watchlist', _wlLastData ? 8000 : 45000);
+    const d = await apiJson('/api/watchlist', 12500);
     syncMarketDay();
     marketAuto = d.market.date === marketDay ? d.market : null;
     renderMarket();
-    $('wlStatus').textContent = `最新行情 ${d.quote_time || "未知"} · 报价 ${d.current_n}/${d.total_n} · 5分钟线 ${d.items.filter(it => it.five_minute_asof).length}/${d.total_n} · 趋势 ${d.trend_n}/${d.total_n} · 资金 ${d.flow_n}/${d.total_n} · 页面刷新 ${d.time}`;
+    feedStatus(d);
+    const span = d.oldest_current && d.oldest_current!==d.quote_time ? d.oldest_current+' 至 '+d.quote_time.slice(11) : d.quote_time;
+    $('wlStatus').textContent = `行情 ${span || "未知"} · 报价 ${d.current_n}/${d.total_n} · 分时 ${d.items.filter(it => it.chg_5m!=null).length}/${d.total_n} · 5分钟线 ${d.items.filter(it => it.five_minute_asof).length}/${d.total_n} · 趋势 ${d.trend_n}/${d.total_n} · 资金 ${d.flow_n}/${d.total_n} · 页面刷新 ${d.time}`;
     _wlLastData = d;
     showFactors(d.news_factors);
     $('wlRisk').innerHTML = wlRiskBox(d);
     $('wlAlerts').innerHTML = wlAlertBox(d);
     $('wlFocus').innerHTML = wlFocusBox(d);
     // 标签页标题带告警数, 不切窗口也能看见
-    _wlFails = 0;
     document.title = d.alert_n ? `🔴${d.alert_n} 股票监视系统` : (d.focus_stale && d.focus_stale.length ? '⚠️行情不全 股票监视系统' : '股票监视系统');
     notifyAlerts(d);
     showSignalWarnings(d);
@@ -2010,12 +2038,12 @@ async function refreshWatchlist() {
   } catch (e) {
     marketAuto = null;
     renderMarket(true);
-    $('wlWarnings').replaceChildren();
+    feedStatus(null);
+    for (const id of ['wlWarnings','wlAlerts','wlRisk','wlFocus','wlStrong','wlSectors']) $(id).replaceChildren();
     showFactors(null);
     const last = _wlLastData ? ` · 保留上次快照 ${_wlLastData.quote_time}` : '';
     $('wlStatus').textContent = `刷新失败: ${e.message}${last}`;
-    // 连续3次失败(约10秒以上): 标题明示"告警已中断", 别让上次的"无告警"快照被当成现状
-    if (++_wlFails >= 3) document.title = '⛔行情中断 告警暂停';
+    document.title = '⛔行情中断 告警暂停';
   } finally { _wlBusy = false; }
 }
 function wlStart() {
@@ -2039,16 +2067,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def _send(self, body, ctype="application/json; charset=utf-8", status=200):
         data = body.encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
         try:
+            self.send_response(status)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
             self.wfile.write(data)
-        except (BrokenPipeError, ConnectionResetError):
-            # 浏览器关闭/刷新页面不应影响服务进程。
-            pass
+        except (ConnectionError, TimeoutError):
+            self.close_connection = True
 
     def _send_error(self, exc):
         if isinstance(exc, RemoteDataError):
@@ -2073,7 +2100,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if u.path == "/api/watchlist":
             try:
-                self._send(json.dumps(watchlist_run(), ensure_ascii=False))
+                self._send(json.dumps(watchlist_run(), ensure_ascii=False, allow_nan=False))
             except Exception as e:
                 traceback.print_exc()
                 self._send_error(e)
