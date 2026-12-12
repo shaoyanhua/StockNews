@@ -9,16 +9,25 @@ import traceback
 from collections import Counter, OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from functools import lru_cache
+from pathlib import Path
+from statistics import median
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
 from predict_updown import (market_now, quote_current, quote_stamp, require_history, MARKET_TZ,
+                            CACHE, INDUSTRY_HISTORY, tdx_connect, _current_industry,
                             tencent_kline_vol, realtime_quotes,
                             _tencent_kline_bars, S, UA, RemoteDataError)
 from announcement_sample import notice_snapshot
 from peer_divergence import PEER_GROUPS, peer_pattern
 from radar_forecast import forecast_snapshots
-from live_feeds import minute_series, minute_changes, expected_ranges, prior_flows, today_flow_backup, top_divergence
+from live_feeds import (minute_series, minute_tail, changes_from_tail, expected_ranges,
+                        prior_flows, today_flow_backup, top_divergence, downside_context)
+from downside import DownsideMonitor, peer_moves
+from downside_model import apply_pool_validation
+
+_downside = DownsideMonitor()
 
 PORT = int(os.environ.get("STOCKNEWS_PORT", "8688"))
 
@@ -84,10 +93,12 @@ CURRENT_WATCH = ("300502", "300308", "300394", "688629", "688820", "600183", "30
 
 FOCUS = {"600183", "600176", "002916", "603986",
          "688256", "600206", "002384", "301217",
-         "300394", "300502", "688825", "300604", "300475",
-         "515050", "588200", "560780"}   # 通信ETF华夏 / 科创芯片ETF嘉实 / 半导体设备ETF广发
+         "300394", "300502", "688825", "300604", "300475"}
+FOCUS.update(code for code, _, branch in WATCHLIST if branch == "ETF")
 
 MARKET_INDEX = "sh000300"
+_PEER_CALENDAR = MARKET_INDEX
+_wl_history = {}  # 记录每日行业表的刷新时间，失败后限频重试
 
 # 普通监视栏的分类(每只票只归一类, 顺序即页面展示顺序)。WATCHLIST 的"赛道分支"是更细的
 # 产业链位置, 用于赛道轮动统计; 这里是看盘时的筛选视角。新增观察池股票必须在此归类
@@ -254,6 +265,7 @@ def _refresh_trend(code, day):
         raw = _tencent_kline_bars(code, n=70, fq="" if code == MARKET_INDEX else "qfq")
         bars = [(b[0], float(b[2])) for b in raw]
         require_history(dict(bars), day)
+        result["dates"] = [d for d, _ in bars if d < day]
         result["closes"] = [c for d, c in bars if d < day]
         # 日线最高/最低价(与 closes 对齐), 供移动止盈估算近期高点与ATR
         result["highs"] = [float(b[3]) for b in raw if b[0] < day]
@@ -278,6 +290,77 @@ def _refresh_trend(code, day):
             _wl_pending.discard((day, code))
 
 
+def _refresh_peer_industry(day):
+    api = None
+    try:
+        api = tdx_connect()
+        _current_industry(api)
+    except (OSError, RuntimeError, RemoteDataError, ValueError):
+        pass
+    finally:
+        with _wl_lock:
+            _wl_history[day] = time.time()
+            _wl_pending.discard((day, "industry"))
+        if api is not None:
+            api.disconnect()
+
+
+@lru_cache(maxsize=4)
+def _industry_codes(path, modified):
+    result = {}
+    for line in path.read_text(encoding="gbk", errors="ignore").splitlines():
+        fields = line.split("|")
+        if len(fields) >= 3 and fields[2].startswith("T"):
+            result[fields[1]] = fields[2][:5]
+    return result
+
+
+def _peer_strength(watchlist, quotes, snaps, day):
+    """只用当时已经归档的行业成员及同一交易日起点，剔除自身和 ETF。"""
+    observed, industries = None, {}
+    try:
+        paths = [p for root in (INDUSTRY_HISTORY, Path(CACHE) / "industry")
+                 for p in root.glob("????-??-??.cfg") if p.stem <= day]
+        if paths:
+            path = max(paths, key=lambda p: p.stem)
+            industries = _industry_codes(path, path.stat().st_mtime_ns)
+            observed = path.stem
+    except OSError:
+        pass
+    calendar = snaps.get(_PEER_CALENDAR, {}).get("dates", [])
+    result = {}
+    for code, _, branch in watchlist:
+        if branch == "ETF":
+            continue
+        quote, snap = quotes.get(code, {}), snaps.get(code, {})
+        aligned = (quote.get("qdate") == day and (quote.get("price") or 0) > 0
+                   and (quote.get("last_close") or 0) > 0)
+        prices = dict(zip(snap.get("dates", []), snap.get("closes", [])))
+        windows = {}
+        for n in (5, 20):
+            start = calendar[-n] if len(calendar) >= n else None
+            ret = None
+            if aligned and start and prices.get(start) and prices.get(calendar[-1]):
+                ratio = prices[calendar[-1]] / prices[start] * quote["price"] / quote["last_close"]
+                ret = round((ratio-1)*100, 2)
+            windows[str(n)] = dict(start_date=start, return_pct=ret, peer_n=0, median_pct=None, excess_pp=None)
+        result[code] = dict(industry=industries.get(code), membership_date=observed,
+                            end_date=day if aligned else None, windows=windows, peer_total=0)
+    for code, entry in result.items():
+        if not entry["industry"]:
+            continue
+        peers = [p for c, p in result.items() if code != c and entry["industry"] == p["industry"]]
+        entry["peer_total"] = len(peers)
+        for n, window in entry["windows"].items():
+            valid = [p["windows"][n]["return_pct"] for p in peers if p["windows"][n]["return_pct"] is not None]
+            window["peer_n"] = len(valid)
+            if valid:
+                window["median_pct"] = round(median(valid), 2)
+                if window["return_pct"] is not None:
+                    window["excess_pp"] = round(window["return_pct"] - median(valid), 2)
+    return result
+
+
 def _trend_snapshots(codes, day):
     snapshots = {}
     now = time.time()
@@ -293,6 +376,11 @@ def _trend_snapshots(codes, day):
             if key not in _wl_pending:
                 _wl_pending.add(key)
                 _wl_pool.submit(_refresh_trend, code, day)
+        if (_PEER_CALENDAR in codes and (day, "industry") not in _wl_pending
+                and now - _wl_history.get(day, 0) > 1800
+                and not (Path(CACHE) / "industry" / f"{day}.cfg").exists()):
+            _wl_pending.add((day, "industry"))
+            _wl_pool.submit(_refresh_peer_industry, day)
     return snapshots
 
 
@@ -326,7 +414,7 @@ def _momentum(changes):
     if d5 is None:
         speed_label = "采样中"
     elif d5 >= 1.0:
-        speed_label = "加速上涨"
+        speed_label = "快速上涨"
     elif d5 >= 0.2:
         speed_label = "温和走强"
     elif d5 > -0.2:
@@ -334,7 +422,7 @@ def _momentum(changes):
     elif d5 > -1.0:
         speed_label = "转弱"
     else:
-        speed_label = "加速下跌"
+        speed_label = "快速下跌"
     return dict(changes, speed_label=speed_label)
 
 
@@ -363,10 +451,10 @@ def _score_stock(pct, trend, mom, main_pct):
     add("今日下跌", -1.2, None if pct is None else pct < 0)
 
     d5 = mom.get("chg_5m")
-    add("涨速加速(近5分钟再涨≥1%)", 1.5, None if d5 is None else d5 >= 1.0)
+    add("快速上涨(近5分钟再涨≥1%)", 1.5, None if d5 is None else d5 >= 1.0)
     add("涨速走强(近5分钟+0.2~1%)", 0.8, None if d5 is None else 0.2 <= d5 < 1.0)
     add("涨速转弱(近5分钟-1~-0.2%)", -1.0, None if d5 is None else -1.0 < d5 <= -0.2)
-    add("涨速加速下跌(近5分钟≤-1%)", -1.8, None if d5 is None else d5 <= -1.0)
+    add("快速下跌(近5分钟≤-1%)", -1.8, None if d5 is None else d5 <= -1.0)
 
     raw = sum(c["pts"] for c in conds if c["met"])
     return max(0.0, min(10.0, round(raw, 1))), conds
@@ -757,8 +845,20 @@ def watchlist_run():
     today = now.date().isoformat()
     snaps = _trend_snapshots(current, today)
     market = _market_assessment(current.pop(MARKET_INDEX, {}), snaps.get(MARKET_INDEX, {}), today)
-    forecasts = forecast_snapshots(current, now)
+    trading = {c: q for c, q in current.items() if (q.get("vol") or 0) > 0}
+    forecasts = forecast_snapshots(trading, now)
     flows = {c: f for c, f in flow_quotes.items() if c in current and _monitor_quote_current(f["stamp"], now)}
+    observations, sources = {}, {}
+    for code, q in trading.items():
+        stamp = _trading_stamp(quote_stamp(q["stamp"]))
+        if abs((_trading_stamp(now)-stamp).total_seconds()) > 90:
+            continue
+        hm = stamp.strftime("%H:%M")
+        series = minute_series(code)
+        sources[code] = (series or {}).get("source")
+        observations[code] = (hm, minute_tail(series, q.get("price"), today, hm), q.get("pct"))
+    peers = peer_moves(WATCHLIST, observations)
+    strength = _peer_strength(WATCHLIST, current, snaps, today)
     items = []
     for code, name, branch in WATCHLIST:
         original = rt.get(code) or {}
@@ -768,17 +868,25 @@ def watchlist_run():
         now_hm = (trading_stamp or now).strftime("%H:%M")
         f = flows.get(code) or {}
         pct = q.get("pct")
-        peak = top_divergence(code, today, now_hm) if (q.get("vol") or 0) > 0 else None
+        peak = top_divergence(code, today, now_hm) if code in observations else None
         main_pct = f.get("main_pct")
-        mom = _momentum(minute_changes(minute_series(code), q.get("price"), today, now_hm)
-                        if q else {})
-        ranges = expected_ranges(code, today, now_hm) if q else None
+        prices = observations.get(code, (None, [], None))[1]
+        mom = _momentum(changes_from_tail(prices))
+        ranges = expected_ranges(code, today, now_hm) if code in observations else None
+        context = downside_context(code, today, now_hm, peak) if code in observations else {}
+        synced = f and abs((_trading_stamp(f["stamp"])-trading_stamp).total_seconds()) <= 60
+        risk = _downside.assess(code, today, trading_stamp, prices, q.get("vwap"), f if synced else {},
+                                lone_strengths.get(code), peers.get(code, {}), peak, context) if prices else None
+        divergence = risk["peak"] if risk else (peak or {}).get("confirmed")
+        if not risk and divergence and ("RSI" not in divergence["factors"] and len(divergence["factors"]) < 2
+                                        or q["price"] > divergence["second_high"]):
+            divergence = None
         sn = snaps.get(code) or {}
         closes = sn.get("closes") or []
-        prior_flow = prior_flows(code, today) if q else None
+        prior_flow = prior_flows(code, today) if code in trading else None
         prior = _prior_days(closes, prior_flow["main"] if prior_flow else None) if q else None
         # 东财当日资金流缺失时的新浪备选(口径不同: 只展示, 不进评分/形态/强势判定)
-        alt_flow = today_flow_backup(code, today) if q and main_pct is None else None
+        alt_flow = today_flow_backup(code, today) if code in trading and main_pct is None else None
         live_px = q.get("price")
         # 与盘中回测同口径: D-1序列 + 当前实时价。
         # 仅当行情确属今天才拼接: 盘前/休市日腾讯返回的"现价"就是昨收, 拼上去会让昨天
@@ -824,6 +932,10 @@ def watchlist_run():
                 elif alert == "warn":
                     alert = "danger"
                     alert_reason += " · 形态转弱"
+            if risk and risk["level"] == 3:
+                reason = "、".join(s["name"] for s in risk["signals"] if s["level"] >= 2)
+                alert_reason = " · ".join(filter(None, (alert_reason, reason)))
+                alert = "danger"
         else:
             alert, alert_reason = "", ""
 
@@ -831,7 +943,9 @@ def watchlist_run():
             "code": code, "name": q.get("name") or name, "branch": branch,
             "category": CATEGORY_OF.get(code, "其他"),
             "lone_strength": lone_strengths.get(code),
-            "top_divergence": peak["signal"] if peak else None,
+            "top_divergence": divergence if divergence and divergence["confirmed"] else None,
+            "risk": risk, "downside": context,
+            "peer_strength": strength.get(code),
             "five_minute_asof": peak["end"] if peak else None,
             "quote_time": stamp.strftime("%Y-%m-%d %H:%M:%S") if stamp else None,
             "quote_current": bool(q), "quote_source": original.get("source"), "price": original.get("price"), "pct": pct, "turnover": turnover,
@@ -841,7 +955,7 @@ def watchlist_run():
             "ranges": ranges, "prior": prior, "rotation": _rotation_tag(prior, pct, main_pct if main_pct is not None
                                                           else alt_flow and alt_flow["main_pct"]),
             "prior_flow_source": prior_flow["source"] if prior_flow else None,
-            "alt_flow": alt_flow, "minute_source": (minute_series(code) or {}).get("source"),
+            "alt_flow": alt_flow, "minute_source": sources.get(code),
             "mcap_yi": f.get("mcap_yi"),
             "main_net_yi": f.get("main_net_yi"), "main_pct": main_pct,
             "super_net_yi": f.get("super_net_yi"),
@@ -869,6 +983,7 @@ def watchlist_run():
             "shape_note": shape.get("note", ""),
             "alert": alert, "alert_reason": alert_reason,
         })
+    apply_pool_validation(items, lambda branch: "科技" if branch in PEER_GROUPS else branch)
     items.sort(key=lambda x: (not x["quote_current"], -x["score"]))
 
     sectors = OrderedDict()
@@ -926,7 +1041,7 @@ def watchlist_run():
 
     strong = [it for it in items if it["is_strong"]]
     focus = [it for it in items if it["is_focus"]]
-    focus.sort(key=lambda x: (x["pct"] if x["pct"] is not None else 0))
+    focus.sort(key=lambda x: (x["branch"] != "ETF", x["pct"] if x["pct"] is not None else 0))
     alerts = [it for it in focus if it["alert"]]
     alerts.sort(key=lambda x: (x["alert"] != "danger",
                                 x["pct"] if x["pct"] is not None else 0))
@@ -1121,6 +1236,15 @@ button:hover { opacity:.9; } button:disabled { opacity:.5; cursor:wait; }
   margin-left:.25rem; font-size:.84rem; font-weight:800; white-space:nowrap; vertical-align:middle; }
 .signalwarn.lone { background:#934900; }
 .signalwarn.peak { background:#a52236; }
+.riskline { display:flex; flex-wrap:wrap; gap:.3rem; align-items:center; margin:.32rem 0;
+  font-size:.76rem; color:var(--muted); font-variant-numeric:tabular-nums; }
+.riskchip { font-weight:700; font-size:.78rem; border-radius:4px; padding:.09rem .42rem;
+  display:inline-block; white-space:nowrap; background:#f7ecd1; color:#775200; }
+.riskchip.r2 { color:#8f350b; background:#ffe2c9; }
+.riskchip.r3 { color:white; background:#a52236; }
+.riskchip.r0 { color:#16604c; background:#dbf1e9; }
+.riskline small { margin-left:auto; }
+.riskevidence { display:grid; gap:.15rem; font-size:.76rem; margin:.35rem 0; color:var(--ink); }
 #wlWarnings:not(:empty) { border-left:4px solid #a52236; background:#fff6e8; padding:.4rem .6rem;
   margin:.35rem 0; font-size:.8rem; }
 .wlnums { display:flex; justify-content:space-between; font-size:.78rem; font-variant-numeric:tabular-nums; }
@@ -1165,7 +1289,7 @@ button:hover { opacity:.9; } button:disabled { opacity:.5; cursor:wait; }
 .maValue { display:inline-block; }
 .wlforecast { border-left:3px solid var(--accent); padding-left:.5rem; }
 .wlforecast b { color:#324464; font-size:.9rem; }
-.horizons { display:flex; gap:.9rem; margin:.1rem 0; }
+.horizons { display:flex; flex-wrap:wrap; gap:.4rem .72rem; margin:.1rem 0; }
 .hz { display:flex; flex-direction:column; line-height:1.3; }
 .hz i { font-style:normal; font-size:.68rem; color:var(--muted); }
 .hz strong { font-size:.88rem; }
@@ -1253,7 +1377,7 @@ function condRow(c) {
     `<span class="pts ${vc}">${c.met ? (c.pts > 0 ? '+' : '') + c.pts : '未计分'}</span></div>`;
 }
 function scoreCls(s) { return s >= 7 ? 'wl-strong' : (s >= 4 ? 'wl-mid' : 'wl-weak'); }
-const WL_SPEED_ICON = {'加速上涨':'⏫','温和走强':'↗','走平':'→','转弱':'↘','加速下跌':'⏬',
+const WL_SPEED_ICON = {'快速上涨':'⏫','温和走强':'↗','走平':'→','转弱':'↘','快速下跌':'⏬',
   '采样中':'…','行情数据缺':'?'};
 const cnCalendar = new Intl.DateTimeFormat('sv-SE', {timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit'});
 let marketDay = '', marketAuto = null;
@@ -1417,7 +1541,7 @@ function wlAlertBox(d) {
     ? `<div class="wlalertrow warn"><span class="wlalertname">ℹ️ ${d.trail_degraded_n} 只日线缺失/未对齐，止盈线已降级为今日高点+5%估算</span></div>` : '';
   if (!d.alerts || !d.alerts.length)
     return `<div class="wlfocusbox"><div class="wlfocustitle">
-      <span>${d.focus_stale && d.focus_stale.length ? "重点行情不全 · 已覆盖标的未触发跌幅、回撤或形态告警" : "重点监视 · 未触发跌幅、回撤或形态告警"}</span>
+      <span>${d.focus_stale && d.focus_stale.length ? "重点行情不全 · 已覆盖标的暂无告警" : "重点监视 · 已覆盖数据暂无告警"}</span>
       <small>阈值 跌3%警戒 / 跌5%严重 / 自20日高点回撤达减仓线(2倍ATR, 5~10%)</small></div>${stale}${degraded}</div>`;
   const onlyWarn = d.danger_n === 0;
   const rows = d.alerts.map(it => `<div class="wlalertrow ${it.alert}">
@@ -1439,7 +1563,7 @@ function loneEvidence(it) {
 function peakEvidence(it) {
   const p = it.top_divergence;
   return `5分钟波峰 ${p.first}（${p.first_high} 元）→ ${p.second}（${p.second_high} 元），` +
-    `RSI(14) ${p.first_rsi} → ${p.second_rsi}，${p.confirmed} 确认`;
+    `RSI(14) ${p.first_rsi} → ${p.second_rsi}，${p.factors.join('、')}背离，${p.confirmed} 确认`;
 }
 function warningTags(it) {
   const peak = it.top_divergence ? `<span class="signalwarn peak" title="${peakEvidence(it)}">⚠ 顶背离</span>` : '';
@@ -1448,19 +1572,21 @@ function warningTags(it) {
 }
 const loneNotified = new Map();
 function showSignalWarnings(d) {
-  const marked = d.items.filter(it => it.lone_strength || it.top_divergence);
+  const marked = d.items.filter(it => it.lone_strength || it.top_divergence || it.risk?.level === 3)
+    .sort((a,b) => (b.risk?.level||0) - (a.risk?.level||0));
   const marketOpen = d.live_session && !(d.time >= '11:30' && d.time < '13:00');
   const panel = $('wlWarnings');
   panel.replaceChildren();
   if (marked.length) {
     const heading = document.createElement('b');
-    heading.textContent = marketOpen ? '盘中警告 · 高抛观察' : '最近行情警告';
+    heading.textContent = marketOpen ? '盘中警告 · 下行风险与高位异动' : '最近行情警告';
     panel.append(heading);
     for (const it of marked) {
       const line = document.createElement('div');
       line.textContent = it.name + ' ' + sgn(it.pct,'%') + ' ';
       line.insertAdjacentHTML('beforeend', warningTags(it));
       const evidence = [];
+      if (it.risk?.level === 3) evidence.push('高风险 · ' + it.risk.signals.filter(s=>s.level>=2).map(s=>s.name).join('、'));
       if (it.top_divergence) evidence.push(peakEvidence(it));
       if (it.lone_strength) evidence.push(loneEvidence(it));
       line.append('　' + evidence.join(' · '));
@@ -1486,13 +1612,13 @@ function wlFocusBox(d) {
     const dd = (it.drawdown===null||it.drawdown===undefined) ? '' : `${it.drawdown.toFixed(1)}%`;
     const mark = it.alert === 'danger' ? '🔴' : (it.alert === 'warn' ? '🟡' : '·');
     return `<div class="wlfocusrow">
-      <span class="nm">${mark} ${it.name}${warningTags(it)}${shapeTag(it)}${it.vol_warn?volTag(it):''}</span>
+      <span class="nm">${mark} ${it.name}${warningTags(it)} ${riskLine(it,true)}${shapeTag(it)}${it.vol_warn?volTag(it):''}</span>
       <span class="dd" title="${it.trail ? `自近20日高点 ${it.trail.peak} 回撤；第一批减仓线 -${it.trail.x}%，第二批 -${it.trail.second}%（2倍ATR，限5~10%）` : '行情不足，无法计算'}">${dd}</span>
       <span class="pc ${cls(it.pct)}">${it.pct===null?'—':sgn(it.pct,'%')}</span>
     </div>`;
   }).join('');
   return `<div class="wlfocusbox"><div class="wlfocustitle">
-    <span>🎯 重点监视 ${d.focus_n} 只</span><small>右列=自20日高点回撤 · 按涨幅升序</small>
+    <span>🎯 重点监视 ${d.focus_n} 只</span><small>右列为20日高点回撤 · ETF 置顶，组内按涨幅升序</small>
     </div>${rows}</div>`;
 }
 function wlStrongBox(d) {
@@ -1533,19 +1659,51 @@ function volTag(it) {
 function wlTrendCell(v, label, extra) {
   return `<div class="wlcell ${cls(v)}" data-label="近${label}涨跌">${v == null ? '—' : sgn(v, '%')}${extra || ''}</div>`;
 }
-// 走势判断: 未来5分钟/15分钟/至收盘, 只用 看涨/看跌/横盘 三态。
-// 回测(32日×49股×3.9万样本): 5/15分钟方向样本外命中≈49%、IC≈0.02, 无预测力, 故这两档恒为横盘,
-// 只给"80%概率不超过±x%"的波动区间(样本外覆盖率79.7%/80.3%); 至收盘仅在方向模型通过历史验证时才表态。
-const HORIZONS = [['h5','5分钟'],['h15','15分钟'],['hc','至收盘']];
-function horizonHtml(fc, ranges) {
-  const side = {'倾向上行':['看涨','pos'],'倾向下行':['看跌','neg']}[fc.label] || ['横盘',''];
+function riskLine(it, compact=false) {
+  const r = it.risk;
+  if (!r) return compact ? '' : '<div class="riskline">' + (it.quote_current ? '分时待采样或数据中断' : '缺少当日行情 · 分时预警暂停') + '</div>';
+  const tags = r.signals.filter(s=>s.name!=='顶背离');
+  const chip = s => `<span class="riskchip r${s.level}" title="${s.reason}">${s.name}</span>`;
+  if (compact) return tags.length ? chip(tags[0]) : '';
+  const move = r.change == null ? '' : r.change > 0 ? ' ↑ 风险上升' : r.change < 0 ? ' ↓ 风险缓解' : ' → 维持';
+  if (!r.level && !tags.length && !(r.change < 0)) return r.minutes < 15 ?
+    `<div class="riskline">连续分时 ${r.minutes} 分钟 · 长窗口采样中</div>` : '';
+  const level = ['暂无触发','留意','中风险','高风险'][r.level];
+  return `<div class="riskline"><b class="riskchip r${r.level}">${level}${move}</b>${tags.map(chip).join('')}
+    <small>${r.asof} · 与上一交易分钟比较</small></div>`;
+}
+function riskEvidence(it) {
+  const r = it.risk, ctx = it.downside || {}, peer = it.peer_strength;
+  const lines = (r?.signals || []).map(s=>`<div><b>${s.name}</b> · ${s.reason}</div>`);
+  if (r) lines.push(`<div>${it.minute_source}连续分时 ${r.minutes} 分钟 · ${r.sigma ? '历史分钟波动估计 '+r.sigma.toFixed(2)+'%' : '使用默认波动阈值'} · 风险等级描述当前走势</div>`);
+  if (peer?.industry) {
+    for (const [n,w] of Object.entries(peer.windows)) {
+      if (w.excess_pp != null) lines.push(`<div>近${n}日相对同业 ${sgn(w.excess_pp,' 个百分点')} · 同业中位数 ${sgn(w.median_pct,'%')}（观察池 ${w.peer_n} 只，行业快照 ${peer.membership_date}）</div>`);
+    }
+  }
+  for (const [n,p] of Object.entries(ctx.probabilities||{})) {
+    const score = (p.brier == null ? '' : ` · Brier ${p.brier}，基准 ${p.baseline}（越低越好）`)
+      + (p.recent_n == null ? '' : ` · 近8日 ${p.recent_n} 个不重叠窗口`)
+      + (p.recent_brier == null ? '' : `，Brier ${p.recent_brier}，基准 ${p.recent_base}`);
+    const pool = p.pool_n ? ` · 观察池近8日 ${p.pool_n} 个候选窗口，Brier ${p.pool_brier}，基准 ${p.pool_base}` : '';
+    lines.push(`<div>${ctx.asof} 起 ${n} 分钟 · ${p.pool_reason ? p.pool_reason+' · ' : ''}个股${p.reason} · 同类样本 ${p.n}，逐日验证 ${p.tests}${score}${pool}</div>`);
+  }
+  return `<div class="riskevidence">${lines.join('')}</div>`;
+}
+const HORIZONS = [['h5','5分钟'],['h15','15分钟'],['h30','30分钟'],['hc','至收盘']];
+function horizonHtml(fc, ranges, ctx={}) {
+  const side = {'倾向上行':['看涨','pos'],'倾向下行':['看跌','neg']}[fc.label] || ['方向不明',''];
   if (ranges && !Object.keys(ranges).length) return '<span class="hz"><strong>已收盘</strong></span>';
   return HORIZONS.map(([key, name]) => {
     const r = ranges?.[key];
-    const [word, c] = key === 'hc' ? side : ['横盘',''];
-    const tip = r == null ? '波动区间加载中' : `80%的概率涨跌幅不超过±${r.toFixed(2)}%（同股近20日同时段统计）`;
+    const p = ctx.probabilities?.[key.slice(1)];
+    if (key !== 'hc' && ctx.probabilities && !p) return '';
+    const [word, c] = key === 'hc' ? side : p?.prob != null ?
+      [`下跌概率 ${Math.round(p.prob*100)}%`,p.prob>=.6?'neg':''] : ['方向不明',''];
+    const tip = (p ? `相对 ${ctx.asof} 的 ${ctx.anchor} 元，期末收低的估计概率。${p.pool_reason||p.reason}。` : '')
+      + (r == null ? '' : `同股近20日同时段绝对波动的80%分位为 ${r.toFixed(2)}%`);
     return `<span class="hz" title="${tip}"><i>${name}</i><strong class="${c}">${word}</strong>`
-      + `<small>${r == null ? '—' : '±' + r.toFixed(2) + '%'}</small></span>`;
+      + `<small>${r == null ? (key==='h30' && ctx.asof ? ctx.asof+' 起' : '—') : '±' + r.toFixed(2) + '%'}</small></span>`;
   }).join('');
 }
 // 前2日涨跌与主力净流入: 用于看今天是否轮动到。仅描述, 回测前2日资金对当日涨幅无预测力。
@@ -1607,9 +1765,10 @@ function wlRow(it, sector, showCat) {
       <div class="wlcell volcell" style="text-align:left" data-label="估算量比">${volTag(it) || '—'}</div>
       ${supCell}
     </div>
+    ${riskLine(it)}
     <div class="wlfacts">
       <div class="wlforecast">
-        <div class="horizons" title="${fc.reason || ''}">${horizonHtml(fc, it.ranges)}</div>
+        <div class="horizons" title="${fc.reason || ''}">${horizonHtml(fc, it.ranges, it.downside)}</div>
         ${fc.review ? observed : sureLine}</div>
       <div title="累计换手率达到5%标记为高换手。量比按前五个交易日均量和已交易分钟数折算。">
         <b>${it.tape_reading}</b><small>成交量 ${volume}　换手率 ${turnover}</small></div>
@@ -1621,8 +1780,9 @@ function wlRow(it, sector, showCat) {
     <div class="wlwhy">${shapeTag(it)}${waveTag}${flowTag}${metChips}</div>
     <details class="wldetails" ${_wlOpen.has(it.code)?'open':''}
         ontoggle="wlToggle('${it.code}', this.open)"><summary>走势验证 / 全部评分条件 / 形态判定</summary>
-      <div class="forecastEvidence"><b>走势判断口径</b> · 5分钟/15分钟：回测方向无预测力，恒为横盘，仅给80%波动区间
-        （同股近20日同时段，样本外覆盖率80%）。至收盘：25个同股同刻相似日投票，须通过逐日向前验证才表态，否则横盘。
+      ${riskEvidence(it)}
+      <div class="forecastEvidence"><b>走势判断口径</b> · 下跌概率以最后完整5分钟线的收盘价为起点，估算指定周期末收低的概率。
+        样本不足或未通过验证时不报概率。± 为历史绝对波动的80%分位。至收盘采用25个同股同刻相似日投票，通过逐日验证才显示方向。
         “今日大概率收阳/阴”：现价距今开的幅度相对剩余时间的典型波动，收盘仍在今开同侧的概率≥90%才显示（回放命中约96%）。
         ${candleWhy}${fc.cutoff_price != null ? `开盘 ${fc.open_price.toFixed(digits)}，截时 ${fc.cutoff_price.toFixed(digits)}。` : ''}</div>
       <div class="condlist">${(it.conds||[]).map(condRow).join('')}</div>
@@ -1656,6 +1816,7 @@ function wlBeep(danger) {
   } catch (_) {}
 }
 function notifyAlerts(d) {
+  if (!d.live_session || (d.time >= '11:30' && d.time < '13:00')) return;
   const fresh = [], now = Date.now();
   for (const it of d.focus) {
     if (!it.quote_current) continue;
@@ -1703,18 +1864,23 @@ function wlGroup(title, arr, row) {
 }
 function wlRenderList(d) {
   const cats = d.categories;
-  if (!['all', 'watching', 'focus'].includes(_wlFilter) && !cats.includes(_wlFilter)) _wlFilter = 'all';
+  if (!['all', 'watching', 'focus','risk'].includes(_wlFilter) && !cats.includes(_wlFilter)) _wlFilter = 'all';
+  const risky = it => it.risk?.level >= 2 || it.lone_strength || it.top_divergence || it.alert;
   const n = f => d.items.filter(f).length;
   const chips = [['all', '全部', d.items.length], ['watching', '当前监视', n(it => it.watch_rank != null)],
-    ['focus', '★重点监视', n(it => it.is_focus)],
-    ...cats.map(c => [c, c, n(it => it.category === c)])].filter(c => c[2] > 0);
+    ['focus', '★重点监视', n(it => it.is_focus)], ['risk','⚠ 风险',n(risky)],
+    ...cats.map(c => [c, c, n(it => it.category === c)])].filter(c => c[2] > 0 || c[0] === 'risk');
   $('wlFilter').innerHTML = chips.map(([key, label, count]) =>
     `<button data-f="${key}" class="${key === _wlFilter ? 'on' : ''}">${label}<small>${count}</small></button>`).join('');
   const sectors = new Map(d.sectors.map(s => [s.branch, s]));
   const row = (it, showCat) => wlRow(it, sectors.get(it.branch), showCat);
-  const focus = d.items.filter(it => it.is_focus);
+  const focus = d.items.filter(it => it.is_focus).sort((a,b)=>(b.branch==='ETF')-(a.branch==='ETF'));
   let html;
-  if (_wlFilter === 'watching') {
+  if (_wlFilter === 'risk') {
+    const rank = it => it.alert==='danger' ? 4 : it.risk?.level || 1;
+    html = wlGroup('风险观察',d.items.filter(risky).sort((a,b)=>rank(b)-rank(a)),it=>row(it,true))
+      || '<div class="wlgrouphead">已覆盖行情暂无中高风险、独狼或顶背离提示</div>';
+  } else if (_wlFilter === 'watching') {
     html = wlGroup('当前监视', d.items.filter(it => it.watch_rank != null).sort((a, b) => a.watch_rank - b.watch_rank),
       it => row(it, true));
   } else if (_wlFilter === 'focus') {

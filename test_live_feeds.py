@@ -13,7 +13,7 @@ def rows_for(days, closes):
     for d in range(days):
         day = (date(2026, 1, 1) + timedelta(days=d)).isoformat()
         for i in range(lf.DAY_BARS):
-            out.append({"day": f"{day} 09:35:00", "close": str(closes(d, i))})
+            out.append({"day": f"{day} {lf.FIVE_MIN_ENDS[i]}:00", "close": str(closes(d, i))})
     return out
 
 

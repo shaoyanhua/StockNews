@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import requests
 
+from downside_model import predict, train
 from predict_updown import S, UA, market_now, quote_symbol
 
 DAY_BARS = 48                  # 每个交易日的5分钟K线数(09:35 … 15:00)
@@ -137,56 +138,114 @@ def _minute_ttl():
 
 _MINUTE_SOURCES = (_throttled(_fetch_minutes, gap=0.15, cooldown=300),
                    _throttled(_fetch_minutes_sina, gap=0.15, cooldown=300))
-_minutes = AsyncCache(lambda code: _first_available(_MINUTE_SOURCES, code, "分钟走势"),
-                      ttl=_minute_ttl, retry=60, workers=1)
+
+
+def _current_minutes(code):
+    """主源成功响应但时间落后时也要尝试备选。"""
+    now = market_now()
+    hm = now.strftime("%H:%M")
+    hm = "11:30" if "11:30" <= hm <= "13:00" else min(hm, "15:00")
+    day = now.date().isoformat()
+    best, coverage = None, -1
+    for fetch in _MINUTE_SOURCES:
+        try:
+            series = fetch(code)
+            if series["date"] != day:
+                continue
+            n = len(minute_tail(series, 1, day, hm))
+            if n > coverage:
+                best, coverage = series, n
+            if n >= min(31, MINUTE_SLOT.get(hm, 0)+1):
+                break
+        except NETWORK_ERRORS:
+            continue
+    if best is None:
+        raise ValueError("暂无当日分钟行情")
+    return best
+
+
+_minutes = AsyncCache(_current_minutes, ttl=_minute_ttl, retry=20, workers=1)
 
 
 def minute_series(code):
-    return _minutes.get(code)
+    return _minutes.get(code, market_now().date().isoformat())
 
 
 def _clock_minutes(hm):
     return int(hm[:2]) * 60 + int(hm[3:5])
 
 
-def minute_changes(series, price, day, hm):
-    """现价相对前 N 个交易分钟(跳过午休)的变化%。分钟线落后于报价超过1分钟、或不是当日, 一律不给。"""
-    none = {f"chg_{n}m": None for n in MINUTE_WINDOWS}
-    if not series or series["date"] != day or not price:
-        return none
-    points = series["prices"]
-    if abs(_clock_minutes(hm) - _clock_minutes(points[-1][0])) > 1:
-        return none
-    return {f"chg_{n}m": round((price / points[-1 - n][1] - 1) * 100, 2) if len(points) > n else None
+MINUTE_ENDS = ("09:30",) + tuple(f"{m // 60:02d}:{m % 60:02d}" for start in (570, 780)
+                                  for m in range(start + 1, start + 121))
+MINUTE_SLOT = {hm: i for i, hm in enumerate(MINUTE_ENDS)}
+
+
+def minute_tail(series, price, day, hm):
+    """只保留连续、无重复的尾部。报价可补足最后一分钟，13:00 不重复计入午休。"""
+    slot = MINUTE_SLOT.get(hm)
+    if slot is None or not series or series["date"] != day or not price or not math.isfinite(price) or price <= 0:
+        return []
+    by_slot = {}
+    for stamp, close in series["prices"]:
+        j = MINUTE_SLOT.get(stamp)
+        if j is not None and slot-60 <= j <= slot:
+            by_slot[j] = close if j not in by_slot and close > 0 and math.isfinite(close) else None
+    if slot in by_slot and by_slot[slot] is None:
+        return []
+    tail = [price]
+    for j in range(slot-1, -1, -1):
+        if not by_slot.get(j):
+            break
+        tail.append(by_slot[j])
+    return tail[::-1] if len(tail) > 1 else []
+
+
+def changes_from_tail(prices):
+    return {f"chg_{n}m": round((prices[-1] / prices[-1 - n] - 1) * 100, 2) if len(prices) > n else None
             for n in MINUTE_WINDOWS}
+
+
+def minute_changes(series, price, day, hm):
+    return changes_from_tail(minute_tail(series, price, day, hm))
 
 
 # ── 未来5分钟/15分钟/至收盘的典型波动区间(新浪5分钟线) ────────────────
 
-def _five_minute_rows(code, count):
+def sina_bars(code, count, scale=5):
     r = S.get("https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData",
-              params={"symbol": quote_symbol(code), "scale": 5, "ma": "no", "datalen": count},
+              params={"symbol": quote_symbol(code), "scale": scale, "ma": "no", "datalen": count},
               headers={"User-Agent": UA}, timeout=(3, 10))
     r.raise_for_status()
     rows = r.json()
     if not isinstance(rows, list) or not rows:
-        raise ValueError("5分钟线不可用")
+        raise ValueError(f"{scale}分钟线不可用")
     return rows
+
+
+def _five_minute_rows(code, count):
+    return sina_bars(code, count)
 
 
 def _fetch_range_table(key):
     code, day = key
-    table = range_table(_five_minute_rows(code, 1200), day)
+    rows = _five_minute_rows(code, 1970)
+    table = range_table(rows, day)
     if table is None:
         raise ValueError("5分钟线不足")
-    return table
+    prior = [(d, c) for d, c in _complete_sessions(rows).items() if d < day][-40:]
+    replay = {}
+    model, scale = train([c for d, c in prior], replay)
+    return table, model, scale, replay, tuple(d for d, c in prior[-8:])
 
 
 def _complete_sessions(rows):
     days = {}
     for r in rows:
-        days.setdefault(r["day"][:10], []).append(float(r["close"]))
-    return {d: closes for d, closes in sorted(days.items()) if len(closes) == DAY_BARS}
+        days.setdefault(r["day"][:10], []).append(r)
+    return {d: [float(b["close"]) for b in bars] for d, bars in sorted(days.items())
+            if tuple(b["day"][11:16] for b in bars) == FIVE_MIN_ENDS
+            and all(math.isfinite(float(b["close"])) and float(b["close"]) > 0
+                    and float(b.get("volume", 1)) > 0 for b in bars)}
 
 
 def _quantile(values, q):
@@ -235,7 +294,23 @@ def expected_ranges(code, day, hm):
     if i == DAY_BARS - 1:
         return {}
     table = _ranges.get((code, day))
-    return dict(zip(("h5", "h15", "hc"), table[i])) if table else None
+    return dict(zip(("h5", "h15", "hc"), table[0][i])) if table else None
+
+
+def downside_context(code, day, hm, snap):
+    i = bar_index(hm)
+    if i is None or i == DAY_BARS - 1:
+        return {}
+    data = _ranges.get((code, day))
+    if not data:
+        return {}
+    _, model, scale, replay, dates = data
+    result = {"sigma": scale[i], "replay": replay, "dates": dates}
+    if snap and snap["end"] == day + " " + FIVE_MIN_ENDS[i]:
+        probabilities = predict(model, i, snap.get("closes", []))
+        if probabilities:
+            result.update(asof=FIVE_MIN_ENDS[i], anchor=snap["closes"][-1], probabilities=probabilities)
+    return result
 
 
 FIVE_MIN_ENDS = tuple(f"{m // 60:02d}:{m % 60:02d}" for start in (570, 780)
@@ -253,7 +328,7 @@ def peak_snapshot(rows, day, index):
         high, close, vol = (float(row[k]) for k in ("high", "close", "volume"))
         valid = (stamp not in bars and math.isfinite(high) and math.isfinite(close)
                  and 0 < close <= high and math.isfinite(vol) and vol > 0)
-        bars[stamp] = (high, close) if valid else None
+        bars[stamp] = (high, close, vol) if valid else None
     if not bars.get(end):
         raise ValueError("最新完整5分钟线未到")
     # 从最后一段连续交易K线预热，跨午休不计空档，缺失/重复K线中断序列。
@@ -296,7 +371,45 @@ def peak_snapshot(rows, day, index):
                       "first_high": segment[a][1], "second_high": segment[b][1],
                       "first_rsi": round(rsi[a], 2), "second_rsi": round(rsi[b], 2),
                       "confirmed": segment[b+2][0][11:]}
-    return {"end": end, "signal": signal}
+    # signal 保留为原版 RSI 研究对照。页面只接收过滤后的 confirmed / forming。
+    fast = slow = segment[0][2]
+    dif = []
+    for _, _, close, _ in segment:
+        fast += 2 / 13 * (close-fast)
+        slow += 2 / 27 * (close-slow)
+        dif.append(fast-slow)
+
+    def divergence(a, b, confirmed):
+        if segment[b][1] <= segment[a][1] or rsi[b] is None:
+            return None
+        if any(row[1] > segment[b][1] for row in segment[b+1:]):
+            return None
+        factors = []
+        if rsi[a] - rsi[b] >= 3:
+            factors.append("RSI")
+        if a >= 34 and dif[a] - dif[b] >= segment[b][2] * .0005:
+            factors.append("MACD")
+        if sum(row[3] for row in segment[b-1:b+1]) <= .7 * sum(row[3] for row in segment[a-1:a+1]):
+            factors.append("缩量")
+        return dict(first=segment[a][0][11:], second=segment[b][0][11:],
+                    first_high=segment[a][1], second_high=segment[b][1],
+                    first_rsi=round(rsi[a], 2), second_rsi=round(rsi[b], 2),
+                    confirmed=segment[b+2][0][11:] if confirmed else None, factors=factors)
+
+    confirmed = forming = None
+    if len(peaks) >= 2 and len(segment) - peaks[-1] <= 8:
+        confirmed = divergence(peaks[-2], peaks[-1], True)
+    if peaks:
+        for i in range(len(segment)-1, max(peaks[-1]+2, len(segment)-3), -1):
+            if segment[i][1] > max(segment[i-1][1], segment[i-2][1]):
+                forming = divergence(peaks[-1], i, False)
+                if forming:
+                    break
+    today = [r for r in segment if r[0][:10] == day]
+    return {"end": end, "signal": signal, "confirmed": confirmed, "forming": forming,
+            "closes": [r[2] for r in today[-4:]],
+            "volume_ratio": (round(today[-1][3] / (sum(r[3] for r in today[-6:-1])/5), 2)
+                             if len(today) >= 6 else None)}
 
 
 def _fetch_peak(code):
