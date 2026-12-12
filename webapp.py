@@ -26,6 +26,7 @@ from live_feeds import (minute_series, minute_tail, changes_from_tail, expected_
                         prior_flows, today_flow_backup, top_divergence, downside_context)
 from downside import DownsideMonitor, peer_moves
 from downside_model import apply_pool_validation
+from news_factors import build_panel
 
 _downside = DownsideMonitor()
 
@@ -856,7 +857,7 @@ def watchlist_run():
         hm = stamp.strftime("%H:%M")
         series = minute_series(code)
         sources[code] = (series or {}).get("source")
-        observations[code] = (hm, minute_tail(series, q.get("price"), today, hm), q.get("pct"))
+        observations[code] = (hm, minute_tail(series, q.get("price"), today, hm, window=240), q.get("pct"))
     peers = peer_moves(WATCHLIST, observations)
     strength = _peer_strength(WATCHLIST, current, snaps, today)
     items = []
@@ -870,7 +871,7 @@ def watchlist_run():
         pct = q.get("pct")
         peak = top_divergence(code, today, now_hm) if code in observations else None
         main_pct = f.get("main_pct")
-        prices = observations.get(code, (None, [], None))[1]
+        prices = observations.get(code, (None, [], None))[1][-61:]
         mom = _momentum(changes_from_tail(prices))
         ranges = expected_ranges(code, today, now_hm) if code in observations else None
         context = downside_context(code, today, now_hm, peak) if code in observations else {}
@@ -958,6 +959,9 @@ def watchlist_run():
             "alt_flow": alt_flow, "minute_source": sources.get(code),
             "mcap_yi": f.get("mcap_yi"),
             "main_net_yi": f.get("main_net_yi"), "main_pct": main_pct,
+            "synced_main_pct": main_pct if synced else None,
+            "synced_main_yi": f.get("main_net_yi") if synced else None,
+            "flow_time": f["stamp"].isoformat(timespec="seconds") if synced else None,
             "super_net_yi": f.get("super_net_yi"),
             "flow_label": flow_label,
             "main_inflow": bool(main_pct is not None and main_pct > 0),
@@ -1042,6 +1046,15 @@ def watchlist_run():
     strong = [it for it in items if it["is_strong"]]
     focus = [it for it in items if it["is_focus"]]
     focus.sort(key=lambda x: (x["branch"] != "ETF", x["pct"] if x["pct"] is not None else 0))
+    factors = build_panel(items, observations, snaps, snaps.get(MARKET_INDEX, {}).get("dates", []), now)
+    factor_by_code = {r["code"]: r for r in factors["focus"]}
+    for it in focus:
+        row = factor_by_code[it["code"]]
+        it["factor_alert"] = row["alert"]
+        it["factor_outlook"] = row["outlook"]
+        if row["outlook"] == "利空后走弱":
+            it["alert"] = it["alert"] or "warn"
+            it["alert_reason"] = " · ".join(filter(None, (it["alert_reason"], "利空后走弱，关注均价线与同行")))
     alerts = [it for it in focus if it["alert"]]
     alerts.sort(key=lambda x: (x["alert"] != "danger",
                                 x["pct"] if x["pct"] is not None else 0))
@@ -1059,6 +1072,7 @@ def watchlist_run():
             "categories": list(CATEGORIES),
             "strong": strong, "strong_n": len(strong), "total_n": len(items),
             "focus": focus, "focus_n": len(focus),
+            "news_factors": factors,
             "risk": risk,
             "alerts": alerts, "alert_n": len(alerts),
             # 行情缺失/过期的重点标的: 它们的告警是暂停的, 页面必须明说, 不能让人误以为"无告警=安全"
@@ -1245,6 +1259,17 @@ button:hover { opacity:.9; } button:disabled { opacity:.5; cursor:wait; }
 .riskchip.r0 { color:#16604c; background:#dbf1e9; }
 .riskline small { margin-left:auto; }
 .riskevidence { display:grid; gap:.15rem; font-size:.76rem; margin:.35rem 0; color:var(--ink); }
+.newsFactors { margin:.5rem 0 .75rem; border:1px solid var(--line); border-radius:8px; background:var(--panel);
+  font-size:.8rem; padding:.55rem .7rem; font-variant-numeric:tabular-nums; }
+.newsFactors summary { cursor:pointer; line-height:1.8; }
+.newsFactors small { color:var(--muted); font-size:.72rem; }
+.newsFactors .nfscroll { overflow-x:auto; padding:.25rem 0; }
+.newsFactors table { border-collapse:collapse; width:100%; white-space:nowrap; font-size:.76rem; }
+.newsFactors td,.newsFactors th { text-align:right; padding:.29rem .43rem; border-bottom:1px solid var(--line); }
+.newsFactors :is(td,th):first-child { position:sticky; left:0; text-align:left; background:var(--panel); }
+.newsFactors tr.hot td { color:#9e2939; font-weight:700; }
+.newsFactors .nfevent { margin:.35rem 0; padding:.3rem .5rem; background:var(--bg); overflow-wrap:anywhere; }
+.newsFactors a { color:var(--accent); }
 #wlWarnings:not(:empty) { border-left:4px solid #a52236; background:#fff6e8; padding:.4rem .6rem;
   margin:.35rem 0; font-size:.8rem; }
 .wlnums { display:flex; justify-content:space-between; font-size:.78rem; font-variant-numeric:tabular-nums; }
@@ -1326,6 +1351,8 @@ button:hover { opacity:.9; } button:disabled { opacity:.5; cursor:wait; }
     <details id="noticeDetails" hidden><summary>查看命中标题</summary><ul id="noticeHits"></ul></details></div>
 </section>
 <main class="wlpanel">
+    <details class="newsFactors" id="newsPanel"><summary id="newsHeadline">科技链情绪 · 因子采样中</summary>
+      <div id="newsDetail"></div></details>
     <div class="wlhead">
       <h2>换赛道雷达</h2>
       <span>
@@ -1347,6 +1374,66 @@ button:hover { opacity:.9; } button:disabled { opacity:.5; cursor:wait; }
 </main>
 <script>
 const $ = id => document.getElementById(id);
+function showFactors(p) {
+  const box = $('newsDetail'), head = $('newsHeadline');
+  if (!p) { head.textContent = '科技链情绪 · 暂无同步数据'; box.replaceChildren(); return; }
+  const val = (x,unit='%') => x == null ? '—' : sgn(x,unit);
+  const c = p.chain;
+  const ratio = (n,total) => total ? n+'/'+total : '—';
+  const heat = c.phase==='同步急跌' ? 3 : ['同步转弱','弱势震荡','高位回落'].includes(c.phase) ? 2 : c.phase==='同步走强' ? 0 : 1;
+  const evidence = p.events.length ? ' · 消息 '+p.events.length+' 条' : '';
+  head.innerHTML = `<b>科技链情绪</b>　今日${c.mood}　<span class="riskchip r${heat}">${c.phase}</span>　覆盖 ${c.covered}/${c.total}
+   　近5分中位 ${val(c.m5)}　下跌 ${ratio(c.down,c.m5_n)}　均价线下 ${ratio(c.below,c.vwap_n)}
+   　<b>重点预警 ${p.alerts.length}</b>${evidence}　<small>展开看分组、重点标的和消息反应</small>`;
+  function element(tag, text, parent=box, cls='') {
+    const node = document.createElement(tag);
+    node.textContent = text;
+    node.className = cls;
+    parent.append(node);
+    return node;
+  }
+  const left = box.querySelector('.nfscroll')?.scrollLeft || 0;
+  box.replaceChildren();
+  element('small', '北京时间 '+p.asof.slice(0,19).replace('T',' ')+' · 观察池等权统计，ETF 单列。'+c.outlook+'。');
+  if (p.error) element('div',p.error);
+  if (!p.events.length) element('div','尚无同步的相关消息记录，行情异动仍独立监视。');
+  for (const e of p.events) {
+    const line = element('div', e.published.slice(5,16).replace('T',' ')+' · '+e.status+' · '+e.impact+' · '+e.targets.join('、')+'　',box,'nfevent');
+    const link = element('a', e.title,line);
+    if (e.url.startsWith('https://') || e.url.startsWith('http://')) { link.href=e.url; link.target='_blank'; link.rel='noopener noreferrer'; }
+    const metrics = [['pre15','前15分'],['5','后5分'],['15','后15分'],['30','后30分'],['now','至今'],['since_close','较消息日收盘']];
+    const stats = metrics.filter(([key])=>e.tech_reaction[key].n).map(([key,label])=>{
+      const x=e.tech_reaction[key]; return label+' '+val(x.median)+' ('+x.n+'只)';
+    });
+    if (stats.length) element('div','关联科技股中位数 · '+stats.join('　'),line);
+    const affected = p.focus.flatMap(r=>r.events.filter(x=>x.id===e.id && (x.reaction.now!=null || x.reaction.since_close!=null))
+      .map(x=>r.name+' '+(x.reaction.day ? '第'+x.reaction.day+'交易日较消息日收盘 '+val(x.reaction.since_close) : '消息后 '+val(x.reaction.now))));
+    if (affected.length) element('small',affected.join('　'),line);
+    if (!stats.length && !affected.length) element('small','　无可对齐的当日分时窗口',line);
+  }
+  if (c.covered) element('div', '行情 '+c.quote_start.slice(11)+'–'+c.quote_end.slice(11)+' · 连涨后3日内 '+ratio(c.after_rally,c.rhythm_n)
+    +' · 高风险 '+c.high_risk+' 只 · 量比中位数 '+(c.vol_ratio==null?'—':c.vol_ratio.toFixed(2)));
+  const scroll = element('div','',box,'nfscroll');
+  function table(headers, rows) {
+    const table = element('table','',scroll);
+    const tr = element('tr','',table);
+    headers.forEach(h=>element('th',h,tr));
+    for (const [hot,...cells] of rows) {
+      const row=element('tr','',table,hot?'hot':'');
+      cells.forEach(x=>element('td',x??'—',row));
+    }
+  }
+  table(['科技链分组','全天','短线','覆盖','今日中位','近5分','近15分','5分下跌','均价线下','净流入家数'],
+    [['科技链整体',c],...Object.entries(p.groups)].map(([name,g])=>[g.phase==='同步急跌',name,g.mood,g.phase,
+      g.covered+'/'+g.total,val(g.pct),val(g.m5),val(g.m15),ratio(g.down,g.m5_n),ratio(g.below,g.vwap_n),ratio(g.inflow,g.flow_n)]));
+  const rows = p.focus.slice().sort((a,b)=>Number(b.alert)-Number(a.alert));
+  table(['重点标的','短线观察','节奏','前2日','近5分','近15分','距均价','量比','主力占比','高点回撤','行情时间'],
+    rows.map(r=>[r.alert,r.name,r.outlook,r.rhythm || (r.cycle ? '此前连涨 '+r.cycle.streak+' 日':'—'),
+      val(r.cycle?.prior2),val(r.m5),val(r.m15),val(r.vwap_gap),r.vol_ratio==null?'—':r.vol_ratio.toFixed(2),
+      val(r.main_pct),val(r.drawdown),r.current?r.quote_time.slice(11):'无当日行情']));
+  scroll.scrollLeft = left;
+  element('small','观察未来 5–30 个交易分钟。消息窗口只描述价格变化，待核实消息不升级告警。资金为行情商估算，缺少数据用 — 表示。');
+}
 function sgn(v, suf) { return (v>0?'+':'') + v.toFixed(2) + (suf||''); }
 function cls(v) { return v>0 ? 'pos' : (v<0 ? 'neg' : ''); }
 async function apiJson(url, timeoutMs) {
@@ -1777,7 +1864,7 @@ function wlRow(it, sector, showCat) {
       ${priorHtml(it)}
       <div><b>${it.branch === 'ETF' ? '跨行业ETF组' : it.branch} · ${sectorFlow(sector)}</b><small>观察池轮动 · ${sectorChange(sector)}</small></div>
     </div>
-    <div class="wlwhy">${shapeTag(it)}${waveTag}${flowTag}${metChips}</div>
+    <div class="wlwhy">${it.factor_alert ? '<span class="riskchip r2">'+it.factor_outlook+'</span>' : ''}${shapeTag(it)}${waveTag}${flowTag}${metChips}</div>
     <details class="wldetails" ${_wlOpen.has(it.code)?'open':''}
         ontoggle="wlToggle('${it.code}', this.open)"><summary>走势验证 / 全部评分条件 / 形态判定</summary>
       ${riskEvidence(it)}
@@ -1865,7 +1952,7 @@ function wlGroup(title, arr, row) {
 function wlRenderList(d) {
   const cats = d.categories;
   if (!['all', 'watching', 'focus','risk'].includes(_wlFilter) && !cats.includes(_wlFilter)) _wlFilter = 'all';
-  const risky = it => it.risk?.level >= 2 || it.lone_strength || it.top_divergence || it.alert;
+  const risky = it => it.factor_alert || it.risk?.level >= 2 || it.lone_strength || it.top_divergence || it.alert;
   const n = f => d.items.filter(f).length;
   const chips = [['all', '全部', d.items.length], ['watching', '当前监视', n(it => it.watch_rank != null)],
     ['focus', '★重点监视', n(it => it.is_focus)], ['risk','⚠ 风险',n(risky)],
@@ -1907,6 +1994,7 @@ async function refreshWatchlist() {
     renderMarket();
     $('wlStatus').textContent = `最新行情 ${d.quote_time || "未知"} · 报价 ${d.current_n}/${d.total_n} · 5分钟线 ${d.items.filter(it => it.five_minute_asof).length}/${d.total_n} · 趋势 ${d.trend_n}/${d.total_n} · 资金 ${d.flow_n}/${d.total_n} · 页面刷新 ${d.time}`;
     _wlLastData = d;
+    showFactors(d.news_factors);
     $('wlRisk').innerHTML = wlRiskBox(d);
     $('wlAlerts').innerHTML = wlAlertBox(d);
     $('wlFocus').innerHTML = wlFocusBox(d);
@@ -1923,6 +2011,7 @@ async function refreshWatchlist() {
     marketAuto = null;
     renderMarket(true);
     $('wlWarnings').replaceChildren();
+    showFactors(null);
     const last = _wlLastData ? ` · 保留上次快照 ${_wlLastData.quote_time}` : '';
     $('wlStatus').textContent = `刷新失败: ${e.message}${last}`;
     // 连续3次失败(约10秒以上): 标题明示"告警已中断", 别让上次的"无告警"快照被当成现状

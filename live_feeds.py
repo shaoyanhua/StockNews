@@ -180,7 +180,7 @@ MINUTE_ENDS = ("09:30",) + tuple(f"{m // 60:02d}:{m % 60:02d}" for start in (570
 MINUTE_SLOT = {hm: i for i, hm in enumerate(MINUTE_ENDS)}
 
 
-def minute_tail(series, price, day, hm):
+def minute_tail(series, price, day, hm, window=60):
     """只保留连续、无重复的尾部。报价可补足最后一分钟，13:00 不重复计入午休。"""
     slot = MINUTE_SLOT.get(hm)
     if slot is None or not series or series["date"] != day or not price or not math.isfinite(price) or price <= 0:
@@ -188,7 +188,7 @@ def minute_tail(series, price, day, hm):
     by_slot = {}
     for stamp, close in series["prices"]:
         j = MINUTE_SLOT.get(stamp)
-        if j is not None and slot-60 <= j <= slot:
+        if j is not None and slot-window <= j <= slot:
             by_slot[j] = close if j not in by_slot and close > 0 and math.isfinite(close) else None
     if slot in by_slot and by_slot[slot] is None:
         return []
