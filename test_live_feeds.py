@@ -17,6 +17,33 @@ def rows_for(days, closes):
     return out
 
 
+class PeakWarningTests(unittest.TestCase):
+    day = "2026-12-11"
+
+    def setUp(self):
+        closes = list(range(100, 116)) + [111, 109, 110, 113, 116, 112, 111] + [110] * 7
+        self.rows = [dict(day=f"{self.day} {hm}:00", close=px, high=px, volume=10)
+                     for hm, px in zip(lf.FIVE_MIN_ENDS, closes)]
+
+    def test_requires_two_closed_bars_after_second_peak(self):
+        self.assertIsNone(lf.peak_snapshot(self.rows, self.day, 21)["signal"])
+        sig = lf.peak_snapshot(self.rows, self.day, 22)["signal"]
+        self.assertEqual((sig["first_high"], sig["second_high"]), (115, 116))
+        self.assertGreater(sig["first_rsi"], sig["second_rsi"])
+        self.assertEqual(sig["confirmed"], lf.FIVE_MIN_ENDS[22])
+        self.assertIsNone(lf.peak_snapshot(self.rows, self.day, 28)["signal"])
+
+    def test_invalidation_missing_data_and_clean_recovery(self):
+        self.rows[23]["high"] = 118
+        self.assertIsNone(lf.peak_snapshot(self.rows, self.day, 23)["signal"])
+        del self.rows[18]
+        self.assertIsNone(lf.peak_snapshot(self.rows, self.day, 22)["signal"])
+        with self.assertRaises(ValueError):
+            lf.peak_snapshot(self.rows, self.day, 18)
+        with self.assertRaises(ValueError):
+            lf.peak_snapshot(self.rows, "2026-12-12", 22)
+
+
 class MinuteChangeTests(unittest.TestCase):
     series = {"date": "2026-12-02",
               "prices": [("11:28", 10.0), ("11:29", 10.1), ("11:30", 10.2), ("13:01", 10.3), ("13:02", 10.4), ("13:03", 10.5)]}

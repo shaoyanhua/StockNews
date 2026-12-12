@@ -163,14 +163,20 @@ def minute_changes(series, price, day, hm):
 
 # ── 未来5分钟/15分钟/至收盘的典型波动区间(新浪5分钟线) ────────────────
 
-def _fetch_range_table(key):
-    code, day = key
+def _five_minute_rows(code, count):
     r = S.get("https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData",
-              params={"symbol": quote_symbol(code), "scale": 5, "ma": "no", "datalen": 1200},
+              params={"symbol": quote_symbol(code), "scale": 5, "ma": "no", "datalen": count},
               headers={"User-Agent": UA}, timeout=(3, 10))
     r.raise_for_status()
     rows = r.json()
-    table = range_table(rows, day) if isinstance(rows, list) else None
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("5分钟线不可用")
+    return rows
+
+
+def _fetch_range_table(key):
+    code, day = key
+    table = range_table(_five_minute_rows(code, 1200), day)
     if table is None:
         raise ValueError("5分钟线不足")
     return table
@@ -230,6 +236,86 @@ def expected_ranges(code, day, hm):
         return {}
     table = _ranges.get((code, day))
     return dict(zip(("h5", "h15", "hc"), table[i])) if table else None
+
+
+FIVE_MIN_ENDS = tuple(f"{m // 60:02d}:{m % 60:02d}" for start in (570, 780)
+                      for m in range(start + 5, start + 121, 5))
+
+
+def peak_snapshot(rows, day, index):
+    """同日相邻波峰各以左右两根完整K线确认，RSI(14)按 Wilder 平滑。"""
+    end = day + " " + FIVE_MIN_ENDS[index]
+    bars = {}
+    for row in rows:
+        stamp = row["day"][:16]
+        if stamp > end or stamp[11:] not in FIVE_MIN_ENDS:
+            continue
+        high, close, vol = (float(row[k]) for k in ("high", "close", "volume"))
+        valid = (stamp not in bars and math.isfinite(high) and math.isfinite(close)
+                 and 0 < close <= high and math.isfinite(vol) and vol > 0)
+        bars[stamp] = (high, close) if valid else None
+    if not bars.get(end):
+        raise ValueError("最新完整5分钟线未到")
+    # 从最后一段连续交易K线预热，跨午休不计空档，缺失/重复K线中断序列。
+    segment = []
+    previous_slot = None
+    previous_day = None
+    for stamp, bar in sorted(bars.items()):
+        slot = FIVE_MIN_ENDS.index(stamp[11:])
+        continuous = (previous_slot == slot - 1 if stamp[:10] == previous_day
+                      else previous_slot == DAY_BARS - 1 and slot == 0)
+        if not continuous or bar is None:
+            segment.clear()
+        if bar is not None:
+            segment.append((stamp, *bar))
+        previous_slot, previous_day = slot, stamp[:10]
+
+    gain = loss = 0.0
+    rsi = [None] * len(segment)
+    for i in range(1, len(segment)):
+        change = segment[i][2] - segment[i-1][2]
+        up, down = max(change, 0), max(-change, 0)
+        if i <= 14:
+            gain += up / 14
+            loss += down / 14
+        else:
+            gain = (13 * gain + up) / 14
+            loss = (13 * loss + down) / 14
+        if i >= 14 and gain + loss:
+            rsi[i] = 100 * gain / (gain + loss)
+    peaks = [i for i in range(2, len(segment)-2) if rsi[i] is not None
+             and segment[i-2][0][:10] == day
+             and all(segment[i][1] > segment[j][1] for j in (i-2, i-1, i+1, i+2))]
+    signal = None
+    if len(peaks) >= 2:
+        a, b = peaks[-2:]
+        if (segment[b][1] > segment[a][1] and rsi[b] < rsi[a]
+                and len(segment) - 1 - (b+2) < 6
+                and all(bar[1] <= segment[b][1] for bar in segment[b+3:])):
+            signal = {"first": segment[a][0][11:], "second": segment[b][0][11:],
+                      "first_high": segment[a][1], "second_high": segment[b][1],
+                      "first_rsi": round(rsi[a], 2), "second_rsi": round(rsi[b], 2),
+                      "confirmed": segment[b+2][0][11:]}
+    return {"end": end, "signal": signal}
+
+
+def _fetch_peak(code):
+    now = market_now()
+    index = bar_index(now.strftime("%H:%M"))
+    if index is None:
+        raise ValueError("尚无完整5分钟线")
+    return peak_snapshot(_five_minute_rows(code, 160), now.date().isoformat(), index)
+
+
+_peaks = AsyncCache(_fetch_peak, ttl=4 * 3600, retry=15, workers=3)
+
+
+def top_divergence(code, day, hm):
+    index = bar_index(hm)
+    if index is None:
+        return None
+    snap = _peaks.get(code, token=(day, index))
+    return snap if snap and snap["end"] == day + " " + FIVE_MIN_ENDS[index] else None
 
 
 # ── 前两个交易日的主力净流入(东财日级资金流) ───────────────────────────

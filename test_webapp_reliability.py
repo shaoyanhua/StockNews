@@ -79,6 +79,11 @@ class MarketDataTests(unittest.TestCase):
         self.assertEqual(webapp.CATEGORIES["ETF"], [c for c, _, b in webapp.WATCHLIST if b == "ETF"])
         self.assertTrue(webapp.FOCUS <= set(codes))
 
+    def test_current_watch_tab_codes_are_all_in_the_pool_without_duplicates(self):
+        codes = {c for c, _, _ in webapp.WATCHLIST}
+        self.assertTrue(set(webapp.CURRENT_WATCH) <= codes)
+        self.assertEqual(len(set(webapp.CURRENT_WATCH)), len(webapp.CURRENT_WATCH))
+
     def test_watchlist_synthesis_uses_only_covered_stocks(self):
         watch = [("600001", "甲", "芯片"), ("600002", "乙", "芯片"), ("600003", "丙", "芯片")]
         q = dict(stamp="20261126103000", qdate="2026-11-26", price=15, pct=1,

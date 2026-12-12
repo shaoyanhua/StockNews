@@ -16,8 +16,9 @@ from predict_updown import (market_now, quote_current, quote_stamp, require_hist
                             tencent_kline_vol, realtime_quotes,
                             _tencent_kline_bars, S, UA, RemoteDataError)
 from announcement_sample import notice_snapshot
+from peer_divergence import PEER_GROUPS, peer_pattern
 from radar_forecast import forecast_snapshots
-from live_feeds import minute_series, minute_changes, expected_ranges, prior_flows, today_flow_backup
+from live_feeds import minute_series, minute_changes, expected_ranges, prior_flows, today_flow_backup, top_divergence
 
 PORT = int(os.environ.get("STOCKNEWS_PORT", "8688"))
 
@@ -78,9 +79,12 @@ DEFENSIVE = {"601939", "601288", "601088", "600900", "601919", "601728", "601857
 REFERENCE = {"601318"}
 
 # 重点监视对象: 持仓/待买核心票, 跌幅达阈值立即告警
+# "当前监视"筛选页: 你此刻盯着的几只(顺序即页面顺序)。改这里即可增删, 必须都在 WATCHLIST 里。
+CURRENT_WATCH = ("300502", "300308", "300394", "688629", "688820", "600183", "300475")   # 新易盛/中际旭创/天孚通信/华丰科技/盛合晶微/生益科技/香农芯创
+
 FOCUS = {"600183", "600176", "002916", "603986",
          "688256", "600206", "002384", "301217",
-         "300394", "300502", "688825", "300604",
+         "300394", "300502", "688825", "300604", "300475",
          "515050", "588200", "560780"}   # 通信ETF华夏 / 科创芯片ETF嘉实 / 半导体设备ETF广发
 
 MARKET_INDEX = "sh000300"
@@ -713,6 +717,29 @@ def _trading_stamp(stamp):
     return stamp
 
 
+def _lone_strengths(current):
+    """仅比较同交易日、同一分钟附近的有效成交行情。收盘后统一按15:00对齐。"""
+    groups = {}
+    for code, _, branch in WATCHLIST:
+        group = PEER_GROUPS.get(branch)
+        if group:
+            groups.setdefault(group, []).append(code)
+    observed = {code: _trading_stamp(quote_stamp(q["stamp"])) for code, q in current.items()
+                if (q.get("vol") or 0) > 0}
+    signals = {}
+    for group, members in groups.items():
+        for code in members:
+            if code not in observed:
+                continue
+            moves = [current[c].get("pct") if c in observed and
+                     abs((observed[c] - observed[code]).total_seconds()) <= 60 else None
+                     for c in members if c != code]
+            result = peer_pattern(current[code].get("pct"), moves)
+            if result and result["kind"] == "lone":
+                signals[code] = dict(result, group=group)
+    return signals
+
+
 def watchlist_run():
     """换赛道雷达: 观察池全量实时强度快照, 按综合评分降序 + 按赛道聚合。"""
     codes = [c for c, _, _ in WATCHLIST]
@@ -724,6 +751,7 @@ def watchlist_run():
         raise RemoteDataError("腾讯及新浪均未返回观察池有效行情")
     now = market_now()
     current = {c: q for c, q in rt.items() if _monitor_quote_current(quote_stamp(q["stamp"]), now)}
+    lone_strengths = _lone_strengths(current)
     flow_quotes = _em_cached(codes)
 
     today = now.date().isoformat()
@@ -740,6 +768,7 @@ def watchlist_run():
         now_hm = (trading_stamp or now).strftime("%H:%M")
         f = flows.get(code) or {}
         pct = q.get("pct")
+        peak = top_divergence(code, today, now_hm) if (q.get("vol") or 0) > 0 else None
         main_pct = f.get("main_pct")
         mom = _momentum(minute_changes(minute_series(code), q.get("price"), today, now_hm)
                         if q else {})
@@ -801,6 +830,9 @@ def watchlist_run():
         items.append({
             "code": code, "name": q.get("name") or name, "branch": branch,
             "category": CATEGORY_OF.get(code, "其他"),
+            "lone_strength": lone_strengths.get(code),
+            "top_divergence": peak["signal"] if peak else None,
+            "five_minute_asof": peak["end"] if peak else None,
             "quote_time": stamp.strftime("%Y-%m-%d %H:%M:%S") if stamp else None,
             "quote_current": bool(q), "quote_source": original.get("source"), "price": original.get("price"), "pct": pct, "turnover": turnover,
             "volume_lots": vol["lots"], "ma": trend["ma"], "ma_alignment": trend["alignment"],
@@ -826,6 +858,7 @@ def watchlist_run():
                           and _is_strong(score, trend.get("label"), pct, main_pct)),
             "is_defensive": code in DEFENSIVE,
             "is_focus": code in FOCUS,
+            "watch_rank": CURRENT_WATCH.index(code) if code in CURRENT_WATCH else None,
             "high": q.get("high"), "drawdown": drawdown, "trail": trail,
             "vwap": q.get("vwap"),
             "vol_ratio": vol["ratio"], "vol_label": vol["label"],
@@ -1054,15 +1087,17 @@ button:hover { opacity:.9; } button:disabled { opacity:.5; cursor:wait; }
   border:1px solid var(--line); color:var(--muted); vertical-align:middle; }
 .wlrow { background:var(--bg); border:1px solid var(--line); border-radius:6px;
   padding:.35rem .6rem; }
-.wlline, .wlhdrrow { display:grid; align-items:center; column-gap:.6rem;
-  grid-template-columns:2.8rem minmax(8rem,2fr) repeat(4,minmax(3rem,.75fr)) minmax(4rem,.9fr) minmax(6.6rem,1.3fr) minmax(4rem,.8fr); }
+.wlline, .wlhdrrow { display:grid; align-items:center; column-gap:.45rem;
+  grid-template-columns:2.8rem minmax(8rem,1.8fr) minmax(4.2rem,.85fr) minmax(3.3rem,1.1fr)
+    repeat(2,minmax(3.3rem,.65fr)) minmax(4rem,.72fr) minmax(6rem,1.07fr) minmax(4.2rem,.68fr); }
 .wlhdrrow { position:sticky; top:0; z-index:2; background:var(--panel); font-size:.7rem;
   color:var(--muted); padding:.3rem .6rem; border-bottom:1px solid var(--line); }
 .wlhdrrow span, .wlcell { text-align:right; font-variant-numeric:tabular-nums; }
 .wlhdrrow span:first-child, .wlhdrrow span:nth-child(2),
 .wlhdrrow span:nth-child(8), .wlline > .wlnamecell { text-align:left; }
-.wlcell { font-size:.84rem; font-weight:600; }
-.wlcell small { display:block; font-size:.66rem; font-weight:400; color:var(--muted); }
+.wlcell { font-size:.94rem; font-weight:600; }
+.wlcell small { display:block; font-size:.73rem; font-weight:400; color:var(--muted); }
+.volcell .voltag { font-size:.73rem; }
 .wlcell.wlpct { font-size:1.45rem; font-weight:800; }
 .wlfocusrow .pc { font-size:.95rem; }
 .wlline .wltags { margin:0; }
@@ -1082,6 +1117,12 @@ button:hover { opacity:.9; } button:disabled { opacity:.5; cursor:wait; }
 .wltag.wave { color:#fff; background:var(--up); border-color:var(--up); font-weight:700; }
 .wltag.flow { color:var(--up); border-color:var(--up); }
 .wltag.flowout { color:var(--dn); border-color:var(--dn); }
+.signalwarn { display:inline-block; color:#fff; border-radius:4px; padding:.04rem .42rem;
+  margin-left:.25rem; font-size:.84rem; font-weight:800; white-space:nowrap; vertical-align:middle; }
+.signalwarn.lone { background:#934900; }
+.signalwarn.peak { background:#a52236; }
+#wlWarnings:not(:empty) { border-left:4px solid #a52236; background:#fff6e8; padding:.4rem .6rem;
+  margin:.35rem 0; font-size:.8rem; }
 .wlnums { display:flex; justify-content:space-between; font-size:.78rem; font-variant-numeric:tabular-nums; }
 .wlspeed { color:var(--muted); }
 .wldetails { margin-top:.3rem; } .wldetails summary { font-size:.7rem; color:var(--muted); cursor:pointer; }
@@ -1175,6 +1216,7 @@ button:hover { opacity:.9; } button:disabled { opacity:.5; cursor:wait; }
       <div id="wlStrong"></div>
     </div>
     <div class="wlsectors" id="wlSectors"></div>
+    <div id="wlWarnings"></div>
     <div class="wllisthead" id="wlListHead"></div>
     <div class="wlfilter" id="wlFilter" role="group" aria-label="按分类筛选"></div>
     <div class="wllist" id="wlList"></div>
@@ -1344,7 +1386,7 @@ function wlStrongRow(it) {
   return `<div class="wlstrongrow">
     <div class="wlstrongscore">${it.quote_current ? it.score.toFixed(1) : "—"}</div>
     <div class="wlstrongmain">
-      <div class="wlstrongname">${it.name}<span class="wlbranch">${it.branch}</span></div>
+      <div class="wlstrongname">${it.name}${warningTags(it)}<span class="wlbranch">${it.branch}</span></div>
       <div class="wlstrongmeta">${it.is_main_wave?'⚡主升浪':it.trend_label} · ${flowTxt} ·
         ${WL_SPEED_ICON[it.speed_label]||'·'}${it.speed_label}${chg5}</div>
     </div>
@@ -1375,11 +1417,11 @@ function wlAlertBox(d) {
     ? `<div class="wlalertrow warn"><span class="wlalertname">ℹ️ ${d.trail_degraded_n} 只日线缺失/未对齐，止盈线已降级为今日高点+5%估算</span></div>` : '';
   if (!d.alerts || !d.alerts.length)
     return `<div class="wlfocusbox"><div class="wlfocustitle">
-      <span>${d.focus_stale && d.focus_stale.length ? "重点行情不全 · 已覆盖标的无告警" : "✅ 重点监视 · 无告警"}</span>
+      <span>${d.focus_stale && d.focus_stale.length ? "重点行情不全 · 已覆盖标的未触发跌幅、回撤或形态告警" : "重点监视 · 未触发跌幅、回撤或形态告警"}</span>
       <small>阈值 跌3%警戒 / 跌5%严重 / 自20日高点回撤达减仓线(2倍ATR, 5~10%)</small></div>${stale}${degraded}</div>`;
   const onlyWarn = d.danger_n === 0;
   const rows = d.alerts.map(it => `<div class="wlalertrow ${it.alert}">
-      <span class="wlalertname">${it.alert==='danger'?'🔴':'🟡'} ${it.name}
+      <span class="wlalertname">${it.alert==='danger'?'🔴':'🟡'} ${it.name}${warningTags(it)}
         <span class="wlalertwhy">${it.alert_reason}</span></span>
       <span class="wlalertpct ${cls(it.pct)}">${sgn(it.pct,'%')}</span>
     </div>`).join('');
@@ -1389,13 +1431,62 @@ function wlAlertBox(d) {
       <small>重点监视 ${d.focus_n} 只</small></div>
     ${rows}${stale}${degraded}</div>`;
 }
+function loneEvidence(it) {
+  const s = it.lone_strength;
+  return `${s.group}同行中位数 ${sgn(s.median,'%')}，领先 ${s.lead.toFixed(2)} 个百分点；` +
+    `涨幅达 2% 的同行 ${s.following}/${s.covered} 只，有效报价 ${s.covered}/${s.total} 只`;
+}
+function peakEvidence(it) {
+  const p = it.top_divergence;
+  return `5分钟波峰 ${p.first}（${p.first_high} 元）→ ${p.second}（${p.second_high} 元），` +
+    `RSI(14) ${p.first_rsi} → ${p.second_rsi}，${p.confirmed} 确认`;
+}
+function warningTags(it) {
+  const peak = it.top_divergence ? `<span class="signalwarn peak" title="${peakEvidence(it)}">⚠ 顶背离</span>` : '';
+  const lone = it.lone_strength ? `<span class="signalwarn lone" title="${loneEvidence(it)}">⚠ 独狼</span>` : '';
+  return peak + lone;
+}
+const loneNotified = new Map();
+function showSignalWarnings(d) {
+  const marked = d.items.filter(it => it.lone_strength || it.top_divergence);
+  const marketOpen = d.live_session && !(d.time >= '11:30' && d.time < '13:00');
+  const panel = $('wlWarnings');
+  panel.replaceChildren();
+  if (marked.length) {
+    const heading = document.createElement('b');
+    heading.textContent = marketOpen ? '盘中警告 · 高抛观察' : '最近行情警告';
+    panel.append(heading);
+    for (const it of marked) {
+      const line = document.createElement('div');
+      line.textContent = it.name + ' ' + sgn(it.pct,'%') + ' ';
+      line.insertAdjacentHTML('beforeend', warningTags(it));
+      const evidence = [];
+      if (it.top_divergence) evidence.push(peakEvidence(it));
+      if (it.lone_strength) evidence.push(loneEvidence(it));
+      line.append('　' + evidence.join(' · '));
+      panel.append(line);
+    }
+  }
+  if (marketOpen && window.Notification && Notification.permission === 'granted') {
+    for (const it of marked) {
+      if (!it.lone_strength) continue;
+      const day = it.quote_time.slice(0, 10);
+      if (loneNotified.get(it.code) === day) continue;
+      try {
+        new Notification(`独狼 · 高抛观察　${it.name} ${sgn(it.pct,'%')}`,
+          {body:loneEvidence(it), tag:'wl-lone-' + it.code});
+        loneNotified.set(it.code, day);
+      } catch (_) {}
+    }
+  }
+}
 function wlFocusBox(d) {
   if (!d.focus || !d.focus.length) return '';
   const rows = d.focus.map(it => {
     const dd = (it.drawdown===null||it.drawdown===undefined) ? '' : `${it.drawdown.toFixed(1)}%`;
     const mark = it.alert === 'danger' ? '🔴' : (it.alert === 'warn' ? '🟡' : '·');
     return `<div class="wlfocusrow">
-      <span class="nm">${mark} ${it.name}${shapeTag(it)}${it.vol_warn?volTag(it):''}</span>
+      <span class="nm">${mark} ${it.name}${warningTags(it)}${shapeTag(it)}${it.vol_warn?volTag(it):''}</span>
       <span class="dd" title="${it.trail ? `自近20日高点 ${it.trail.peak} 回撤；第一批减仓线 -${it.trail.x}%，第二批 -${it.trail.second}%（2倍ATR，限5~10%）` : '行情不足，无法计算'}">${dd}</span>
       <span class="pc ${cls(it.pct)}">${it.pct===null?'—':sgn(it.pct,'%')}</span>
     </div>`;
@@ -1506,7 +1597,7 @@ function wlRow(it, sector, showCat) {
   return `<div class="wlrow${rowCls}">
     <div class="wlline">
       <div class="wlscore ${scoreCls(it.score)}">${it.quote_current ? it.score.toFixed(1) : "—"}</div>
-      <div class="wlnamecell"><div class="wlname">${it.name}${it.is_focus?'<span class="focustag">重点</span>':''}${showCat?`<span class="wlcat">${it.category}</span>`:''}<span class="wlbranch">${it.branch}</span></div>
+      <div class="wlnamecell"><div class="wlname">${it.name}${warningTags(it)}${it.is_focus?'<span class="focustag">重点</span>':''}${showCat?`<span class="wlcat">${it.category}</span>`:''}<span class="wlbranch">${it.branch}</span></div>
         <div class="wlbranch" style="margin:0">${it.code} · ${it.quote_source || ""} ${it.quote_time || "行情缺失"}${it.quote_current ? "" : "（无有效现行情）"}</div></div>
       <div class="wlcell wlpct ${cls(it.pct)}" data-label="涨跌幅">${pctTxt}</div>
       <div class="wlcell" data-label="现价">${px}</div>
@@ -1612,9 +1703,10 @@ function wlGroup(title, arr, row) {
 }
 function wlRenderList(d) {
   const cats = d.categories;
-  if (_wlFilter !== 'all' && _wlFilter !== 'focus' && !cats.includes(_wlFilter)) _wlFilter = 'all';
+  if (!['all', 'watching', 'focus'].includes(_wlFilter) && !cats.includes(_wlFilter)) _wlFilter = 'all';
   const n = f => d.items.filter(f).length;
-  const chips = [['all', '全部', d.items.length], ['focus', '★重点监视', n(it => it.is_focus)],
+  const chips = [['all', '全部', d.items.length], ['watching', '当前监视', n(it => it.watch_rank != null)],
+    ['focus', '★重点监视', n(it => it.is_focus)],
     ...cats.map(c => [c, c, n(it => it.category === c)])].filter(c => c[2] > 0);
   $('wlFilter').innerHTML = chips.map(([key, label, count]) =>
     `<button data-f="${key}" class="${key === _wlFilter ? 'on' : ''}">${label}<small>${count}</small></button>`).join('');
@@ -1622,7 +1714,10 @@ function wlRenderList(d) {
   const row = (it, showCat) => wlRow(it, sectors.get(it.branch), showCat);
   const focus = d.items.filter(it => it.is_focus);
   let html;
-  if (_wlFilter === 'focus') {
+  if (_wlFilter === 'watching') {
+    html = wlGroup('当前监视', d.items.filter(it => it.watch_rank != null).sort((a, b) => a.watch_rank - b.watch_rank),
+      it => row(it, true));
+  } else if (_wlFilter === 'focus') {
     html = wlGroup('★ 重点监视', focus.slice().sort((a, b) => cats.indexOf(a.category) - cats.indexOf(b.category)),
       it => row(it, true));
   } else if (_wlFilter === 'all') {
@@ -1644,7 +1739,7 @@ async function refreshWatchlist() {
     syncMarketDay();
     marketAuto = d.market.date === marketDay ? d.market : null;
     renderMarket();
-    $('wlStatus').textContent = `最新行情 ${d.quote_time || "未知"} · 报价 ${d.current_n}/${d.total_n} · 趋势 ${d.trend_n}/${d.total_n} · 资金 ${d.flow_n}/${d.total_n} · 页面刷新 ${d.time}`;
+    $('wlStatus').textContent = `最新行情 ${d.quote_time || "未知"} · 报价 ${d.current_n}/${d.total_n} · 5分钟线 ${d.items.filter(it => it.five_minute_asof).length}/${d.total_n} · 趋势 ${d.trend_n}/${d.total_n} · 资金 ${d.flow_n}/${d.total_n} · 页面刷新 ${d.time}`;
     _wlLastData = d;
     $('wlRisk').innerHTML = wlRiskBox(d);
     $('wlAlerts').innerHTML = wlAlertBox(d);
@@ -1653,6 +1748,7 @@ async function refreshWatchlist() {
     _wlFails = 0;
     document.title = d.alert_n ? `🔴${d.alert_n} 股票监视系统` : (d.focus_stale && d.focus_stale.length ? '⚠️行情不全 股票监视系统' : '股票监视系统');
     notifyAlerts(d);
+    showSignalWarnings(d);
     $('wlStrong').innerHTML = wlStrongBox(d);
     $('wlSectors').innerHTML = wlSectorsBox(d);
     $('wlListHead').textContent = `普通监视栏 · ${d.total_n} 只 · 重点监视置顶，组内按形态与资金评分降序 · 1/5/15分钟为近N个交易分钟的价格涨跌% · 行情每3秒刷新，资金流每30秒更新`;
@@ -1660,6 +1756,7 @@ async function refreshWatchlist() {
   } catch (e) {
     marketAuto = null;
     renderMarket(true);
+    $('wlWarnings').replaceChildren();
     const last = _wlLastData ? ` · 保留上次快照 ${_wlLastData.quote_time}` : '';
     $('wlStatus').textContent = `刷新失败: ${e.message}${last}`;
     // 连续3次失败(约10秒以上): 标题明示"告警已中断", 别让上次的"无告警"快照被当成现状
