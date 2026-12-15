@@ -18,6 +18,19 @@ NOW = datetime(2026, 11, 26, 10, 30, tzinfo=p.MARKET_TZ)
 
 
 class MarketDataTests(unittest.TestCase):
+    def test_only_one_listener_per_port(self):
+        with webapp.MonitorServer(("127.0.0.1", 0), webapp.Handler) as first:
+            with self.assertRaises(OSError):
+                webapp.MonitorServer(first.server_address, webapp.Handler).server_close()
+
+    def test_both_quote_sources_failed(self):
+        with patch.object(p, "tencent_realtime", side_effect=requests.Timeout("timeout")), \
+                patch.object(p, "sina_quotes", side_effect=requests.ConnectionError("offline")), \
+                self.assertLogs(p.__name__, level="WARNING") as logs:
+            self.assertEqual(p.realtime_quotes(["300475"]), {})
+        self.assertIn("Tencent: Timeout", logs.output[0])
+        self.assertIn("Sina: ConnectionError", logs.output[0])
+
     def test_removed_prediction_endpoints_return_not_found(self):
         handler = object.__new__(webapp.Handler)
         handler._send = Mock()

@@ -3,6 +3,7 @@
 import json
 import math
 import os
+import socket
 import threading
 import time
 import traceback
@@ -2108,9 +2109,20 @@ class Handler(BaseHTTPRequestHandler):
         self._send('{"error":"not found"}', status=404)
 
 
+class MonitorServer(ThreadingHTTPServer):
+    # Windows 的 SO_REUSEADDR 允许两个实例同时绑定，导致请求落到旧进程。
+    allow_reuse_address = os.name != "nt"
+
+    def server_bind(self):
+        if os.name == "nt":
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
 if __name__ == "__main__":
-    print(f"股票监视系统已启动: http://127.0.0.1:{PORT} (PID {os.getpid()})", flush=True)
     try:
-        ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
+        with MonitorServer(("127.0.0.1", PORT), Handler) as server:
+            print(f"股票监视系统已启动: http://127.0.0.1:{PORT} (PID {os.getpid()})", flush=True)
+            server.serve_forever()
     except KeyboardInterrupt:
         print("\n股票监视系统已停止", flush=True)

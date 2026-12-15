@@ -21,6 +21,7 @@
 import argparse
 import csv
 import json
+import logging
 import math
 import os
 import socket
@@ -430,9 +431,11 @@ def sina_quotes(codes):
 
 
 def _quote_batch(batch):
+    failures = []
     try:
         primary = tencent_realtime(batch, attempts=1, timeout=(2, 3))
-    except requests.RequestException:
+    except requests.RequestException as exc:
+        failures.append(f"Tencent: {type(exc).__name__} {exc}")
         primary = {}
     now = market_now()
     latest = now.strftime("%Y%m%d%H%M%S")
@@ -450,8 +453,10 @@ def _quote_batch(batch):
                 if (old.get("stamp", "") < q["stamp"] or
                         (old.get("vol") == 0 and q.get("vol") and monitor_current(quote_stamp(q["stamp"]), now))):
                     quotes[c] = q
-        except requests.RequestException:
-            pass
+        except requests.RequestException as exc:
+            failures.append(f"Sina: {type(exc).__name__} {exc}")
+    if not quotes and failures:
+        logging.getLogger(__name__).warning("No quotes: %s", " | ".join(failures))
     return quotes
 
 

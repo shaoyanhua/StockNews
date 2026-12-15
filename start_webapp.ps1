@@ -1,34 +1,57 @@
 $ErrorActionPreference = "Stop"
 
 $projectDir = $PSScriptRoot
-$healthUrl = "http://127.0.0.1:8688/api/health"
+$port = if ($env:STOCKNEWS_PORT) { [int]$env:STOCKNEWS_PORT } else { 8688 }
+$baseUrl = "http://127.0.0.1:$port"
+$healthUrl = "$baseUrl/api/health"
 $pidFile = Join-Path $projectDir "webapp.pid"
 $stdoutLog = Join-Path $projectDir "webapp.current.stdout.log"
 $stderrLog = Join-Path $projectDir "webapp.current.stderr.log"
 $webappFile = Join-Path $projectDir "webapp.py"
 
+function Confirm-StockNewsFeed {
+    try {
+        $snapshot = Invoke-RestMethod -Uri "$baseUrl/api/watchlist" -TimeoutSec 18
+    } catch {
+        throw "StockNews HTTP is up but quotes failed. Check network access and $stderrLog. $_"
+    }
+    if (!$snapshot.items.Count -or ($snapshot.live_session -and !$snapshot.current_n)) {
+        throw "No usable watchlist quotes at $baseUrl. Check feed timestamps and network access."
+    }
+}
+
+$health = $null
 try {
     $health = Invoke-RestMethod -Uri $healthUrl -TimeoutSec 2
-    if ($health.ok) {
-        Write-Host "webapp is already running (PID $($health.pid)): http://127.0.0.1:8688"
-        exit 0
-    }
 }
 catch {
     # Not running; continue with startup.
 }
+if ($health.ok) {
+    Confirm-StockNewsFeed
+    Write-Host "webapp is already running (PID $($health.pid)): $baseUrl"
+    exit 0
+}
 
 $python = Get-Command python -ErrorAction Stop
+Push-Location -LiteralPath $projectDir
+try {
+    # Check outbound access before occupying the port. Previous close is OK out of session.
+    & $python.Source -X utf8 -c "import webapp as w, sys; sys.exit(0 if w.realtime_quotes([w.MARKET_INDEX, '300475']) else 1)"
+    if ($LASTEXITCODE -ne 0) {
+        throw "Quote preflight failed. Start StockNews with network access. No server started."
+    }
+} finally {
+    Pop-Location
+}
 $process = Start-Process `
     -FilePath $python.Source `
-    -ArgumentList @("-u", $webappFile) `
+    -ArgumentList @("-X", "utf8", "-u", ('"' + $webappFile + '"')) `
     -WorkingDirectory $projectDir `
     -RedirectStandardOutput $stdoutLog `
     -RedirectStandardError $stderrLog `
     -WindowStyle Hidden `
     -PassThru
-
-$process.Id | Set-Content -LiteralPath $pidFile -Encoding ascii
 
 for ($attempt = 0; $attempt -lt 20; $attempt++) {
     Start-Sleep -Milliseconds 500
@@ -37,14 +60,16 @@ for ($attempt = 0; $attempt -lt 20; $attempt++) {
     }
     try {
         $health = Invoke-RestMethod -Uri $healthUrl -TimeoutSec 2
-        if ($health.ok) {
-            Write-Host "webapp started (PID $($health.pid)): http://127.0.0.1:8688"
-            Write-Host "Logs: $stdoutLog / $stderrLog"
-            exit 0
-        }
     }
     catch {
-        # Still starting.
+        continue
+    }
+    if ($health.ok) {
+        $health.pid | Set-Content -LiteralPath $pidFile -Encoding ascii
+        Confirm-StockNewsFeed
+        Write-Host "webapp started (PID $($health.pid)): $baseUrl"
+        Write-Host "Logs: $stdoutLog / $stderrLog"
+        exit 0
     }
 }
 
