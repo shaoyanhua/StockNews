@@ -18,6 +18,35 @@ NOW = datetime(2026, 11, 26, 10, 30, tzinfo=p.MARKET_TZ)
 
 
 class MarketDataTests(unittest.TestCase):
+    def test_bank_rotation_uses_independent_windows_and_excludes_nontech(self):
+        def quote(code, branch, day, short, time="10:30:00"):
+            return dict(code=code, branch=branch, pct=day, chg_5m=short,
+                        quote_time="2026-12-24 " + time, quote_current=True)
+
+        bank = quote("601288", "红利/防御", 2, -.3)
+        tech = [quote(str(i), "光模块", -1, .4) for i in range(3)]
+        tech.append(quote("4", "半导体设备", 1, -.5, "10:29:00"))
+        others = [quote("600721", "医药/CXO", 1, -.2), quote("515050", "ETF", 1, -.2)]
+        items = [bank, *tech, *others]
+        result = webapp._bank_rotation(items)
+        self.assertEqual((result["total"], result["day"]["covered"]), (4, 3))
+        self.assertTrue(result["high"])
+        self.assertIn("科技走弱", result["day"]["signal"])
+        self.assertIn("科技走强", result["short"]["signal"])
+        tech[0]["quote_current"] = False
+        self.assertFalse(webapp._bank_rotation(items)["day"]["signal"])
+        bank["quote_current"] = False
+        self.assertIsNone(webapp._bank_rotation(items))
+
+    def test_bank_alone_does_not_imply_reversal(self):
+        items = [dict(code=code, branch=branch, pct=3, chg_5m=None, quote_current=True,
+                      quote_time="2026-12-24 09:31:10")
+                 for code, branch in [("601288", "红利/防御"), ("688498", "光芯片"), ("300502", "光模块")]]
+        result = webapp._bank_rotation(items)
+        self.assertTrue(result["high"])
+        self.assertFalse(result["day"]["signal"])
+        self.assertIsNone(result["short"]["median"])
+
     def test_only_one_listener_per_port(self):
         with webapp.MonitorServer(("127.0.0.1", 0), webapp.Handler) as first:
             with self.assertRaises(OSError):

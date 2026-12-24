@@ -58,6 +58,10 @@ WATCHLIST = [
     ("688836", "宇树科技", "人形机器人"),
     ("688825", "长鑫科技", "存储"), ("688629", "华丰科技", "连接器"),
     ("688820", "盛合晶微", "封测"),
+    ("688498", "源杰科技", "光芯片"), ("002475", "立讯精密", "精密制造"),
+    ("688072", "拓荆科技", "半导体设备"), ("688012", "中微公司", "半导体设备"),
+    ("603893", "瑞芯微", "算力芯片"), ("603119", "浙江荣泰", "绝缘材料"),
+    ("688322", "奥比中光-W", "3D视觉"), ("600721", "百花医药", "医药/CXO"),
     # ETF: 价格3位小数, 东财个股资金流多半缺失(显示"资金数据缺"), 评分按缺失口径计
     ("588200", "科创芯片ETF嘉实", "ETF"), ("560780", "半导体设备ETF广发", "ETF"),
     ("515050", "通信ETF华夏", "ETF"), ("159530", "机器人ETF易方达", "ETF"),
@@ -91,11 +95,11 @@ REFERENCE = {"601318"}
 
 # 重点监视对象: 持仓/待买核心票, 跌幅达阈值立即告警
 # "当前监视"筛选页: 你此刻盯着的几只(顺序即页面顺序)。改这里即可增删, 必须都在 WATCHLIST 里。
-CURRENT_WATCH = ("300502", "300308", "300394", "688629", "688820", "600183", "300475")   # 新易盛/中际旭创/天孚通信/华丰科技/盛合晶微/生益科技/香农芯创
+CURRENT_WATCH = ("300502", "300308", "300394", "688820", "600183", "300475")   # 新易盛/中际旭创/天孚通信/盛合晶微/生益科技/香农芯创
 
 FOCUS = {"600183", "600176", "002916", "603986",
          "688256", "600206", "002384", "301217",
-         "300394", "300502", "688825", "688629", "688820", "300475"}
+         "300394", "300502", "688825", "688820", "300475"}
 FOCUS.update(code for code, _, branch in WATCHLIST if branch == "ETF")
 
 MARKET_INDEX = "sh000300"
@@ -113,12 +117,13 @@ CATEGORIES = OrderedDict([
         "002463", "002916", "600183", "300476", "301217", "688655",   # PCB/CCL
         "002384", "000636", "000725", "688629",                      # 精密制造/被动元件/面板/连接器
         "600206", "688146", "688432", "600176", "002428", "000657",  # 材料/玻纤/稀有金属
-        "002371", "300604", "688120"]),                              # 半导体设备
+        "002371", "300604", "688120", "688072", "688012",            # 半导体设备
+        "002475", "603119"]),                                        # 精密制造/绝缘材料
     ("机器人", ["688836"]),
-    ("国产替代", ["688256", "688041", "688825"]),                    # 国产算力芯片/存储
+    ("国产替代", ["688256", "688041", "688825", "688498", "603893", "688322"]),
     ("银行红利防御", ["601939", "601288", "601088", "600900", "601919", "601728", "601857"]),
     ("大盘参考", ["601318"]),                                         # 中国平安(保险风向标)
-    ("其他", ["601138", "603259"]),                                  # 工业富联(服务器)/药明康德(CXO)
+    ("其他", ["601138", "603259", "600721"]),                        # 服务器/医药
 ])
 CATEGORY_OF = {code: cat for cat, codes in CATEGORIES.items() for code in codes}
 
@@ -833,6 +838,36 @@ def _lone_strengths(current):
     return signals
 
 
+def _bank_rotation(items):
+    """只比较同步报价。农行涨幅较大是观察条件，不推断资金意图。"""
+    bank = next((it for it in items if it["code"] == "601288"), None)
+    if not bank or not bank["quote_current"] or bank["pct"] is None:
+        return None
+    stamp = _trading_stamp(datetime.fromisoformat(bank["quote_time"]))
+    tech = [it for it in items if it["branch"] in PEER_GROUPS]
+    aligned = [it for it in tech if it["quote_current"] and
+               abs((_trading_stamp(datetime.fromisoformat(it["quote_time"])) - stamp).total_seconds()) <= 30]
+
+    def compare(field):
+        values = [it[field] for it in aligned if it[field] is not None]
+        n = len(values)
+        move = bank[field]
+        row = dict(bank=move, covered=n, signal="", median=None)
+        if move is None or n < 2 or n * 4 < len(tech) * 3:
+            return row
+        up = sum(v > 0 for v in values)
+        down = sum(v < 0 for v in values)
+        row.update(median=round(median(values), 2), up=up, down=down)
+        if move > 0 and down * 5 >= n * 3:
+            row["signal"] = "农行涨 · 科技走弱"
+        elif move < 0 and up * 5 >= n * 3:
+            row["signal"] = "农行跌 · 科技走强"
+        return row
+
+    return dict(total=len(tech), time=bank["quote_time"], day=compare("pct"),
+                short=compare("chg_5m"), high=bank["pct"] >= 2)
+
+
 def watchlist_run():
     """换赛道雷达: 观察池全量实时强度快照, 按综合评分降序 + 按赛道聚合。"""
     codes = [c for c, _, _ in WATCHLIST]
@@ -1086,7 +1121,7 @@ def watchlist_run():
             "strong": strong, "strong_n": len(strong), "total_n": len(items),
             "focus": focus, "focus_n": len(focus),
             "news_factors": factors,
-            "risk": risk,
+            "risk": risk, "bank_rotation": _bank_rotation(items),
             "alerts": alerts, "alert_n": len(alerts),
             # 行情缺失/过期的重点标的: 它们的告警是暂停的, 页面必须明说, 不能让人误以为"无告警=安全"
             "focus_stale": [it["name"] for it in focus if not it["quote_current"]],
@@ -1303,6 +1338,13 @@ button:hover { opacity:.9; } button:disabled { opacity:.5; cursor:wait; }
 .marketchoices select { grid-column:2; grid-row:2; font-size:.78rem; font-weight:400; }
 .marketchoices small { font-size:.75rem; color:var(--muted); }
 .marketchoices label + label { border-left:1px solid var(--line); padding-left:clamp(1.5rem,4vw,4rem); }
+.discipline { flex:1 1 33rem; min-width:0; padding:.38rem .85rem; border-left:4px solid #bd1829;
+  border-radius:6px; background:#fff2ef; color:#761626; font-weight:700;
+  font-size:clamp(.9rem,1.12vw,1.08rem); line-height:1.45; text-align:center; align-content:center; }
+.discipline .caption { display:inline-block; margin-right:.6rem; font-size:.78rem; color:#964035; }
+.discipline .action { display:block; margin-top:.2rem; font-size:1.12em; }
+.discipline b { display:inline-block; color:#c41127; font-size:1.55em; line-height:1.22; font-weight:900; }
+.discipline b:last-child { background:#bb1025; color:white; padding:0 .25em .06em; border-radius:4px; }
 @media(max-width:700px) {
   .marketchoices { display:grid; gap:.65rem; }
   .marketchoices label { justify-content:space-between; }
@@ -1358,6 +1400,7 @@ button:hover { opacity:.9; } button:disabled { opacity:.5; cursor:wait; }
       <option value="">自动判断</option><option>偏牛</option><option>偏熊</option><option>震荡</option></select></label>
     <label><span>当日盘面<small id="phaseSource"></small></span><strong id="marketPhase">待判断</strong><select id="phaseChoice" aria-label="手动设置当日盘面">
       <option value="">自动判断</option><option>良性洗盘</option><option>主升浪</option><option>暴跌</option><option>震荡整理</option><option>回调待确认</option></select></label>
+    <aside class="discipline"><span class="caption">纪律提醒</span>5星大利空（或流动性机构筹码或暴雷），或易中天急跌5%，<span class="action">立即抛，立即<b>减仓</b>，<b>减仓</b>！<b>减仓</b>！！！</span></aside>
   </div>
   <div class="marketmeta" id="marketEvidence">等待沪深300行情，可手动选择。</div>
   <details class="marketmeta"><summary>查看判定口径</summary>
@@ -1378,6 +1421,7 @@ button:hover { opacity:.9; } button:disabled { opacity:.5; cursor:wait; }
         <span class="status" id="wlStatus">加载中…</span>
       </span>
     </div>
+    <div id="bankRotation"></div>
     <div class="wltop">
       <div id="wlRisk"></div>
       <div id="wlAlerts"></div>
@@ -1622,6 +1666,46 @@ function wlStrongRow(it) {
     <div class="wlstrongpct"><b class="${cls(it.pct)}">${pctTxt}</b>
       <small>${it.price!=null?it.price.toFixed(it.branch === 'ETF' ? 3 : 2):'—'}</small></div>
   </div>`;
+}
+const rotationNotified = new Map();
+let lastRotation = '';
+function showBankRotation(d) {
+  const box = $('bankRotation'), r = d.bank_rotation;
+  box.replaceChildren();
+  box.className = 'wlrisk';
+  if (!r) {
+    box.textContent = '农业银行与科技链 · 农行报价缺失或过期，联动提醒暂停';
+    return;
+  }
+  const signals = [];
+  if (r.high) signals.push('农行涨幅达 2% · 留意科技能否接力，蓄力假设待验证');
+  const lines = [];
+  for (const [label, row] of [['当日', r.day], ['近5分钟', r.short]]) {
+    if (row.signal) signals.push(label + ' ' + row.signal);
+    const bank = row.bank == null ? '待采样' : sgn(row.bank,'%');
+    const tech = row.median == null ? '联动待确认' :
+      '科技中位数 ' + sgn(row.median,'%') + ' · ' + row.up + '涨 ' + row.down + '跌';
+    lines.push(label + ' 农行 ' + bank + ' · ' + tech + '（' + row.covered + '/' + r.total + '）');
+  }
+  const title = document.createElement('div'), detail = document.createElement('div');
+  title.className = 'hd';
+  detail.className = 'nums';
+  if (signals.length) box.classList.add('warn');
+  const text = signals.join('　') || (r.day.median == null ? '等待同步行情' : '暂未见明显反向联动');
+  title.textContent = (signals.length ? '⚠ ' : '') + '农业银行与科技链 · ' + text;
+  detail.textContent = (d.live_session ? '' : '非交易时段快照 · ') + r.time + '　' + lines.join('　｜　');
+  box.title = '科技链有效覆盖至少75%，报价相差不超过30秒，至少60%与农行反向才提示。农行当日涨幅达到2%单独提醒。';
+  box.append(title, detail);
+  if (!d.live_session) return;
+  const key = signals.join('|');
+  if (key === lastRotation) return;
+  lastRotation = key;
+  if (!key || !window.Notification || Notification.permission !== 'granted') return;
+  if (Date.now() - (rotationNotified.get(key) || 0) < 600000) return;
+  try {
+    new Notification(title.textContent, {body:detail.textContent, tag:'wl-bank-rotation'});
+    rotationNotified.set(key, Date.now());
+  } catch (_) {}
 }
 function wlRiskBox(d) {
   const r = d.risk;
@@ -2025,6 +2109,7 @@ async function refreshWatchlist() {
     $('wlStatus').textContent = `行情 ${span || "未知"} · 报价 ${d.current_n}/${d.total_n} · 分时 ${d.items.filter(it => it.chg_5m!=null).length}/${d.total_n} · 5分钟线 ${d.items.filter(it => it.five_minute_asof).length}/${d.total_n} · 趋势 ${d.trend_n}/${d.total_n} · 资金 ${d.flow_n}/${d.total_n} · 页面刷新 ${d.time}`;
     _wlLastData = d;
     showFactors(d.news_factors);
+    showBankRotation(d);
     $('wlRisk').innerHTML = wlRiskBox(d);
     $('wlAlerts').innerHTML = wlAlertBox(d);
     $('wlFocus').innerHTML = wlFocusBox(d);
@@ -2040,7 +2125,8 @@ async function refreshWatchlist() {
     marketAuto = null;
     renderMarket(true);
     feedStatus(null);
-    for (const id of ['wlWarnings','wlAlerts','wlRisk','wlFocus','wlStrong','wlSectors']) $(id).replaceChildren();
+    for (const id of ['bankRotation','wlWarnings','wlAlerts','wlRisk','wlFocus','wlStrong','wlSectors']) $(id).replaceChildren();
+    $('bankRotation').className = '';
     showFactors(null);
     const last = _wlLastData ? ` · 保留上次快照 ${_wlLastData.quote_time}` : '';
     $('wlStatus').textContent = `刷新失败: ${e.message}${last}`;
