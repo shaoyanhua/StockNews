@@ -1,8 +1,8 @@
-"""东方财富最近一页A股公告中，当天已披露标题的偏向初筛。"""
+"""东方财富 A 股公告标题初筛、业绩预告公告日和定期报告预约日。"""
 import re
 import threading
 import time
-from datetime import datetime
+from datetime import date, datetime, timedelta
 
 import requests
 
@@ -14,6 +14,49 @@ _NEGATIVE = re.compile("业绩预亏|业绩预减|业绩预降|被立案调查|�
 _AMBIGUOUS = re.compile("取消|撤销|更正|澄清|解除|尚未|未能|未收到|未签订|未被|可能|不构成")
 _lock = threading.Lock()
 _cache = None
+
+
+def earnings_dates(codes, today, kind):
+    """按股票批量查询。预告取公告日，定期报告取最新预约日。"""
+    forecast = kind == "forecast"
+    report = "RPT_PUBLIC_OP_NEWPREDICT" if forecast else "RPT_PUBLIC_BS_APPOIN"
+    field = "NOTICE_DATE" if forecast else "APPOINT_PUBLISH_DATE"
+    columns = f"SECURITY_CODE,REPORT_DATE,{field}"
+    if not forecast:
+        columns += ",ACTUAL_PUBLISH_DATE"
+    start = today - timedelta(days=730) if forecast else today
+    query = '(SECURITY_CODE in ("' + '","'.join(codes) + '"))'
+    query += f"({field}>='{start}')"
+    if forecast:
+        query += f"({field}<='{today}')"
+    dates = {}
+    for page in range(1, 11):
+        response = S.get("https://datacenter-web.eastmoney.com/api/data/v1/get",
+                         params=dict(reportName=report, columns=columns, filter=query,
+                                     sortColumns=field + ",SECURITY_CODE", sortTypes="-1,1",
+                                     pageSize=500, pageNumber=page, source="WEB", client="WEB"),
+                         headers={"User-Agent": UA}, timeout=(2, 6))
+        response.raise_for_status()
+        payload = response.json()
+        if not payload["success"]:
+            if payload.get("code") == 9201 and payload.get("message") == "返回数据为空":
+                return {}
+            raise ValueError("披露日期查询失败")
+        result = payload["result"]
+        for row in result["data"]:
+            code = row["SECURITY_CODE"]
+            if code not in codes or not row.get(field):
+                continue
+            day = date.fromisoformat(row[field][:10])
+            if day < start or (forecast and day > today) or (not forecast and row.get("ACTUAL_PUBLISH_DATE")):
+                continue
+            period = date.fromisoformat(row["REPORT_DATE"][:10])
+            entry = (day.isoformat(), period.isoformat())
+            choose = max if forecast else min
+            dates[code] = choose(entry, dates.get(code, entry))
+        if page >= result["pages"]:
+            return dates
+    raise ValueError("披露日期分页不完整")
 
 
 def count_notices(rows, now):

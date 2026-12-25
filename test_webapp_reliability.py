@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 
 import requests
 
-from announcement_sample import count_notices
+from announcement_sample import count_notices, earnings_dates
 import predict_updown as p
 import resistance_levels as levels
 import webapp
@@ -18,6 +18,25 @@ NOW = datetime(2026, 11, 26, 10, 30, tzinfo=p.MARKET_TZ)
 
 
 class MarketDataTests(unittest.TestCase):
+    @patch("announcement_sample.S.get")
+    def test_earnings_uses_notice_not_period_or_future_date(self, get):
+        rows = [dict(SECURITY_CODE="300502", REPORT_DATE="2026-12-31", NOTICE_DATE=day)
+                for day in ("2026-10-29", "2026-11-27", "2026-11-02")]
+        get.return_value.json.side_effect = [
+            dict(success=True, result=dict(pages=2, data=part)) for part in (rows[:2], rows[2:])]
+        self.assertEqual(earnings_dates(["300502"], NOW.date(), "forecast"),
+                         {"300502": ("2026-11-02", "2026-12-31")})
+
+    @patch("announcement_sample.S.get")
+    def test_next_report_excludes_published_and_past_appointments(self, get):
+        rows = [dict(SECURITY_CODE="600721", REPORT_DATE="2026-12-31", APPOINT_PUBLISH_DATE=day,
+                     ACTUAL_PUBLISH_DATE=actual) for day, actual in (
+                         ("2027-04-15", None), ("2026-11-25", None),
+                         ("2026-11-26", "2026-11-26"), ("2027-03-10", None))]
+        get.return_value.json.return_value = dict(success=True, result=dict(pages=1, data=rows))
+        self.assertEqual(earnings_dates(["600721"], NOW.date(), "appointment"),
+                         {"600721": ("2027-03-10", "2026-12-31")})
+
     def test_bank_rotation_uses_independent_windows_and_excludes_nontech(self):
         def quote(code, branch, day, short, time="10:30:00"):
             return dict(code=code, branch=branch, pct=day, chg_5m=short,

@@ -20,7 +20,7 @@ from predict_updown import (market_now, monitor_current, quote_stamp, require_hi
                             CACHE, INDUSTRY_HISTORY, tdx_connect, _current_industry,
                             tencent_kline_vol, realtime_quotes,
                             _tencent_kline_bars, S, UA, RemoteDataError)
-from announcement_sample import notice_snapshot
+from announcement_sample import earnings_dates, notice_snapshot
 from peer_divergence import PEER_GROUPS, peer_pattern
 from radar_forecast import forecast_snapshots
 from live_feeds import (minute_series, minute_tail, changes_from_tail, expected_ranges,
@@ -203,6 +203,33 @@ _wl_em = {"ts": 0.0, "ok_ts": 0.0, "data": {}}
 
 _wl_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="stocknews-radar")
 _wl_pending = set()
+_earnings_cache = {}
+
+
+def _attach_earnings(items):
+    """日期接口独立刷新，不占用行情轮询时间。各榜单引用同一批股票对象。"""
+    today = market_now().date()
+    codes = tuple(sorted(it["code"] for it in items if it["branch"] != "ETF"))
+    if not codes:
+        return
+    now = time.monotonic()
+    with _wl_lock:
+        for kind in ("forecast", "appointment"):
+            cache = _earnings_cache.get(kind)
+            if not cache or cache["key"] != (today, codes):
+                cache = _earnings_cache[kind] = dict(key=(today, codes), due=0, status="loading", dates={})
+            future = cache.get("future")
+            if future and future.done():
+                cache["future"] = None
+                try:
+                    cache.update(dates=future.result(), status="ok", due=now + 600)
+                except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                    cache.update(dates={}, status="error", due=now + 60)
+            if not cache.get("future") and now >= cache["due"]:
+                cache["future"] = _wl_pool.submit(earnings_dates, codes, today, kind)
+            for it in items:
+                if it["branch"] != "ETF":
+                    it[kind + "_date"] = cache["dates"].get(it["code"]) if cache["status"] == "ok" else cache["status"]
 
 
 def _refresh_flows(codes):
@@ -1208,6 +1235,9 @@ button:hover { opacity:.9; } button:disabled { opacity:.5; cursor:wait; }
   padding:.16rem 0; border-bottom:1px dotted var(--line); }
 .wlfocusrow:last-child { border-bottom:none; }
 .wlfocusrow .nm { flex:1; min-width:0; }
+.earnings { display:block; color:#50617a; font-size:.72rem; font-weight:400; line-height:1.45;
+  font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
+.earnings .soon { color:#a62d12; background:#fff0d8; font-weight:700; }
 .wlfocusrow .pc { font-variant-numeric:tabular-nums; font-weight:700; width:4.2rem; text-align:right; }
 .wlfocusrow .dd { font-variant-numeric:tabular-nums; width:4.6rem; text-align:right; color:var(--muted); font-size:.7rem; }
 .voltag { display:inline-block; font-size:.66rem; padding:.05rem .35rem; border-radius:3px;
@@ -1407,7 +1437,7 @@ button:hover { opacity:.9; } button:disabled { opacity:.5; cursor:wait; }
     沪深300点位高于20日线、20日线高于60日线且较5个交易日前上行，判为偏牛；反向判为偏熊。
     偏牛时，均线多头、涨幅≥1%且估算量比≥1.2，标为疑似主升浪；交易满30分钟、缩量（量比&lt;0.8）且回调不足2%，标为疑似良性洗盘。
     指数跌幅≥3%标为暴跌。盘中均线按现价估算，手动选择保存在当前浏览器，当日有效。</details>
-  <div class="noticebox"><span id="noticeSummary">今日公告样本加载中…</span>
+  <div class="noticebox"><span id="forecastSeason" style="color:#a62d12;font-weight:700"></span><span id="earningsError"></span><span id="noticeSummary">今日公告样本加载中…</span>
     <details id="noticeDetails" hidden><summary>查看命中标题</summary><ul id="noticeHits"></ul></details></div>
 </section>
 <main class="wlpanel">
@@ -1541,6 +1571,9 @@ function syncMarketDay() {
     $(id).value = saved.day === day ? saved[id] || '' : '';
   }
   $('marketDay').textContent = day + ' · 沪深300';
+  const md = day.slice(5);
+  $('forecastSeason').textContent = md >= '12-18' || md <= '01-31'
+    ? '1月年度业绩预告窗口（符合条件的公司） · ' : '';
   renderMarket();
 }
 function renderMarket(failed=false) {
@@ -1651,6 +1684,22 @@ function toggleSectors() {
   try { localStorage.setItem('wlSecOpen', _wlSecOpen ? '1' : '0'); } catch (_) {}
   if (_wlLastData) $('wlSectors').innerHTML = wlSectorsBox(_wlLastData);
 }
+function earningsLine(it) {
+  if (it.branch === 'ETF') return '';
+  function label(entry, forecast) {
+    if (!Array.isArray(entry)) return '';
+    const [day, period] = entry;
+    const days = (Date.parse(day) - Date.parse(marketDay)) / 86400000;
+    if (!(days >= 0 && days <= 14)) return '';
+    const quarter = {'03':'一季','06':'半年','09':'三季','12':'年度'}[period.slice(5,7)];
+    const report = period.slice(0,4) + '年' + quarter;
+    const name = forecast ? (days === 0 ? '今日已发业绩预告' : '业绩预告') : '财报预约';
+    return '<span class="soon" title="' + report + (forecast ? '业绩预告公告日' : '定期报告预约披露日，可能变更') + '">' +
+      name + (forecast && days === 0 ? '' : ' ' + day.slice(5)) + '</span>';
+  }
+  const labels = [label(it.forecast_date,true), label(it.appointment_date,false)].filter(Boolean);
+  return labels.length ? '<span class="earnings">' + labels.join(' · ') + '</span>' : '';
+}
 function wlStrongRow(it) {
   const pctTxt = it.pct===null||it.pct===undefined ? '—' : sgn(it.pct,'%');
   const chg5 = it.chg_5m == null ? '' : ` ${sgn(it.chg_5m,'%')}`;
@@ -1660,6 +1709,7 @@ function wlStrongRow(it) {
     <div class="wlstrongscore">${it.quote_current ? it.score.toFixed(1) : "—"}</div>
     <div class="wlstrongmain">
       <div class="wlstrongname">${it.name}${warningTags(it)}<span class="wlbranch">${it.branch}</span></div>
+      ${earningsLine(it)}
       <div class="wlstrongmeta">${it.is_main_wave?'⚡主升浪':it.trend_label} · ${flowTxt} ·
         ${WL_SPEED_ICON[it.speed_label]||'·'}${it.speed_label}${chg5}</div>
     </div>
@@ -1735,7 +1785,7 @@ function wlAlertBox(d) {
   const onlyWarn = d.danger_n === 0;
   const rows = d.alerts.map(it => `<div class="wlalertrow ${it.alert}">
       <span class="wlalertname">${it.alert==='danger'?'🔴':'🟡'} ${it.name}${warningTags(it)}
-        <span class="wlalertwhy">${it.alert_reason}</span></span>
+        <span class="wlalertwhy">${it.alert_reason}</span>${earningsLine(it)}</span>
       <span class="wlalertpct ${cls(it.pct)}">${sgn(it.pct,'%')}</span>
     </div>`).join('');
   return `<div class="wlalertbox${onlyWarn?' warnonly':''}">
@@ -1801,7 +1851,7 @@ function wlFocusBox(d) {
     const dd = (it.drawdown===null||it.drawdown===undefined) ? '' : `${it.drawdown.toFixed(1)}%`;
     const mark = it.alert === 'danger' ? '🔴' : (it.alert === 'warn' ? '🟡' : '·');
     return `<div class="wlfocusrow">
-      <span class="nm">${mark} ${it.name}${warningTags(it)} ${riskLine(it,true)}${shapeTag(it)}${it.vol_warn?volTag(it):''}</span>
+      <span class="nm">${mark} ${it.name}${warningTags(it)} ${riskLine(it,true)}${shapeTag(it)}${it.vol_warn?volTag(it):''}${earningsLine(it)}</span>
       <span class="dd" title="${it.trail ? `自近20日高点 ${it.trail.peak} 回撤；第一批减仓线 -${it.trail.x}%，第二批 -${it.trail.second}%（2倍ATR，限5~10%）` : '行情不足，无法计算'}">${dd}</span>
       <span class="pc ${cls(it.pct)}">${it.pct===null?'—':sgn(it.pct,'%')}</span>
     </div>`;
@@ -1945,7 +1995,8 @@ function wlRow(it, sector, showCat) {
     <div class="wlline">
       <div class="wlscore ${scoreCls(it.score)}">${it.quote_current ? it.score.toFixed(1) : "—"}</div>
       <div class="wlnamecell"><div class="wlname">${it.name}${warningTags(it)}${it.is_focus?'<span class="focustag">重点</span>':''}${showCat?`<span class="wlcat">${it.category}</span>`:''}<span class="wlbranch">${it.branch}</span></div>
-        <div class="wlbranch" style="margin:0">${it.code} · ${it.quote_source || ""} ${it.quote_time || "行情缺失"}${it.quote_current ? "" : "（无有效现行情）"}</div></div>
+        <div class="wlbranch" style="margin:0">${it.code} · ${it.quote_source || ""} ${it.quote_time || "行情缺失"}${it.quote_current ? "" : "（无有效现行情）"}</div>
+        ${earningsLine(it)}</div>
       <div class="wlcell wlpct ${cls(it.pct)}" data-label="涨跌幅">${pctTxt}</div>
       <div class="wlcell" data-label="现价">${px}</div>
       ${wlTrendCell(it.chg_1m,'1分钟')}
@@ -2109,6 +2160,8 @@ async function refreshWatchlist() {
     $('wlStatus').textContent = `行情 ${span || "未知"} · 报价 ${d.current_n}/${d.total_n} · 分时 ${d.items.filter(it => it.chg_5m!=null).length}/${d.total_n} · 5分钟线 ${d.items.filter(it => it.five_minute_asof).length}/${d.total_n} · 趋势 ${d.trend_n}/${d.total_n} · 资金 ${d.flow_n}/${d.total_n} · 页面刷新 ${d.time}`;
     _wlLastData = d;
     showFactors(d.news_factors);
+    $('earningsError').textContent = d.items.some(it => it.forecast_date === 'error' || it.appointment_date === 'error')
+      ? '部分披露日期待核实 · ' : '';
     showBankRotation(d);
     $('wlRisk').innerHTML = wlRiskBox(d);
     $('wlAlerts').innerHTML = wlAlertBox(d);
@@ -2187,7 +2240,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if u.path == "/api/watchlist":
             try:
-                self._send(json.dumps(watchlist_run(), ensure_ascii=False, allow_nan=False))
+                snapshot = watchlist_run()
+                _attach_earnings(snapshot["items"])
+                self._send(json.dumps(snapshot, ensure_ascii=False, allow_nan=False))
             except Exception as e:
                 traceback.print_exc()
                 self._send_error(e)
